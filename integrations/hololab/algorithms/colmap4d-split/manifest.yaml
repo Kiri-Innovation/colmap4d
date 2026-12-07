@@ -1,0 +1,49 @@
+apiVersion: hololab.dev/v1
+kind: Algorithm
+name: col4d/colmap4d-split
+version: 0.2.1
+description: Split a timed Colmap4D model into independent cameras, points and pixels.
+source_entry: split_colmap4d.py
+category: reconstruction/colmap4d
+docs: >-
+  Produces three independent components with local identities and no observations
+  or tracks. Frames and points are ordered by nanoseconds, with ties retaining
+  source table order. Requires complete timestamps. Existing NAME-based merge
+  cannot assemble these outputs.
+inputs:
+  colmap4d:
+    tags: [colmap4d]
+    arrayed: false
+    storage: dir
+outputs:
+  4d_cams:
+    tags: [colmap4d-cams]
+    arrayed: false
+    storage: dir
+  4d_points:
+    tags: [colmap4d-point-cloud]
+    arrayed: false
+    storage: dir
+  4d_images:
+    tags: [colmap4d-images]
+    arrayed: false
+    storage: dir
+params: {}
+requires:
+  packages: [colmap4d>=1.0.4, numpy, Pillow]
+runtime:
+  env: colmap4d
+  gpu:
+    required: false
+  resources:
+    scratch_gb: 12.0
+    mem_gb: 8.0
+exec:
+  typed:
+    api: 1
+    entry: split_colmap4d.py:split
+    type_packs:
+      colmap4d: colmap4d@0.1.0
+      4d_cams: colmap4d-cams@0.1.0
+      4d_points: colmap4d-point-cloud@0.1.0
+      4d_images: colmap4d-images@0.1.0
