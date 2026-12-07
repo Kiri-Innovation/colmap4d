@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from hololab.typed_values import HType, Image, require
 from PIL import Image as PILImage
-from hololab.typed_values import require, HType, Image
 
 
 def inspect_pixels(value, size=None):
@@ -14,12 +14,18 @@ def inspect_pixels(value, size=None):
             stream.seek(24)  # PNG IHDR bit-depth field
             require(stream.read(1) == b"\x08", "expected 8-bit RGB/RGBA PNG")
         if raster.format == "TIFF":
-            require(all(bits == 8 for bits in raster.tag_v2.get(258, (1,))),
-                    "expected 8-bit RGB/RGBA TIFF")
-        require(raster.mode in {"RGB", "RGBA"} and getattr(raster, "n_frames", 1) == 1
-                and "transparency" not in raster.info
-                and min(raster.size) > 0 and (size is None or raster.size == size),
-                "expected a single RGB/RGBA image matching camera dimensions")
+            require(
+                all(bits == 8 for bits in raster.tag_v2.get(258, (1,))),
+                "expected 8-bit RGB/RGBA TIFF",
+            )
+        require(
+            raster.mode in {"RGB", "RGBA"}
+            and getattr(raster, "n_frames", 1) == 1
+            and "transparency" not in raster.info
+            and min(raster.size) > 0
+            and (size is None or raster.size == size),
+            "expected a single RGB/RGBA image matching camera dimensions",
+        )
 
 
 def pixel_name(index):
@@ -32,17 +38,25 @@ class Pixels(HType):
 
     @classmethod
     def read(cls, path, *, spec, io):
+        del spec, io
         root = path / "images"
         files = sorted(root.iterdir())
-        require(all(p.name == pixel_name(i) and p.is_file() and not p.is_symlink()
-                    for i, p in enumerate(files)), "invalid pixel layout")
+        require(
+            all(
+                p.name == pixel_name(i) and p.is_file() and not p.is_symlink()
+                for i, p in enumerate(files)
+            ),
+            "invalid pixel layout",
+        )
         return cls(tuple(Image(p) for p in files))
 
     def validate(self, *, spec):
+        del spec
         for value in self.items:
             inspect_pixels(value)
 
     def write(self, path, *, spec, io):
+        del spec, io
         root = path / "images"
         root.mkdir(parents=True)
         for index, value in enumerate(self.items):
