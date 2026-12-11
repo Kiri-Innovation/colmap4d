@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 
 import pytest
-from PIL import Image
 
 from colmap4d import colmap_io, sidecar
 
@@ -23,6 +22,8 @@ def codecs(monkeypatch):
 
 
 def test_exposure_subset_preserves_tracks_pixels_and_identity(tmp_path, codecs):
+    from PIL import Image
+
     model, _ = codecs
     root = tmp_path / "model"
     sparse = root / "sparse/0"
