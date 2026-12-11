@@ -1,0 +1,39 @@
+apiVersion: hololab.dev/v1
+kind: Algorithm
+name: col4d/colmap4d-sample-cameras
+version: 0.1.0
+description: Sample timed camera observations into independent files for per-camera fan-out.
+source_entry: sample.py
+category: reconstruction/colmap4d
+inputs:
+  source:
+    tags: [colmap4d-cams]
+    storage: dir
+outputs:
+  cameras:
+    tags: [colmap4d-single-cam]
+    storage: dir
+    arrayed: true
+    dim_labels: [camera]
+params:
+  start:
+    type: int
+    min: 0
+    default: 0
+  interval:
+    type: int
+    min: 1
+    default: 1
+requires:
+  packages: [colmap4d>=1.0.4]
+runtime:
+  env: colmap4d
+  gpu:
+    required: false
+exec:
+  typed:
+    api: 1
+    entry: sample.py:sample
+    type_packs:
+      source: colmap4d-cams@0.2.0
+    custom_codecs: true

@@ -1,0 +1,5 @@
+apiVersion: hololab.dev/v1
+kind: Type
+name: colmap4d-single-cam
+version: 0.1.0
+codec: colmap4d_single_cam_codec:SingleCamera

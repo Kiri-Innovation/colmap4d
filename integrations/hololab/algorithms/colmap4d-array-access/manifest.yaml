@@ -1,0 +1,28 @@
+apiVersion: hololab.dev/v1
+kind: Algorithm
+name: col4d/colmap4d-array-access
+version: 0.1.0
+description: Bind an existing colmap4d to the locked logical array codec.
+source_entry: bind.py
+category: reconstruction/colmap4d
+inputs:
+  source:
+    tags: [colmap4d]
+    storage: dir
+outputs:
+  value:
+    tags: [colmap4d]
+    storage: dir
+requires:
+  packages: [colmap4d>=1.0.4, numpy, Pillow]
+runtime:
+  env: colmap4d
+  gpu:
+    required: false
+exec:
+  typed:
+    api: 1
+    entry: bind.py:bind
+    type_packs:
+      source: colmap4d@0.2.0
+      value: colmap4d@0.2.0
