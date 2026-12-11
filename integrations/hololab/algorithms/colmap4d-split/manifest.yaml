@@ -1,7 +1,7 @@
 apiVersion: hololab.dev/v1
 kind: Algorithm
 name: col4d/colmap4d-split
-version: 0.2.1
+version: 0.3.0
 description: Split a timed Colmap4D model into independent cameras, points and pixels.
 source_entry: split_colmap4d.py
 category: reconstruction/colmap4d
@@ -43,7 +43,7 @@ exec:
     api: 1
     entry: split_colmap4d.py:split
     type_packs:
-      colmap4d: colmap4d@0.1.0
-      4d_cams: colmap4d-cams@0.1.0
-      4d_points: colmap4d-point-cloud@0.1.0
+      colmap4d: colmap4d@0.2.0
+      4d_cams: colmap4d-cams@0.2.0
+      4d_points: colmap4d-point-cloud@0.2.0
       4d_images: colmap4d-images@0.1.0

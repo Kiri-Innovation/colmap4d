@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import shutil
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cached_property
 from math import isfinite
+from pathlib import Path
 
-from hololab.typed_values import HType, require
+from colmap4d_single_cam_codec import SingleCamera
+from hololab.array_values import SliceableArrayValue
+from hololab.typed_values import require
 
 from colmap4d import colmap_io as cio
 from colmap4d import sidecar
@@ -44,6 +49,17 @@ def read_clock(root):
     )
     check_clock(value.get("clock_domain"))
     return value["clock_domain"]
+
+
+def read_declared_clock(root):
+    metadata = sidecar.read_time_meta(root / "time_meta.json")
+    require(
+        isinstance(metadata, dict) and metadata.get("time_unit") == "ns",
+        "explicit nanosecond timestamps are required",
+    )
+    domain = metadata.get("clock_domain")
+    check_clock(domain)
+    return domain
 
 
 def check_clock(clock):
@@ -156,44 +172,69 @@ def read_image_times(path):
 
 
 @dataclass(frozen=True)
-class Cameras(HType):
+class Cameras(SliceableArrayValue[SingleCamera]):
     cameras: dict[int, cio.Camera]
     poses: dict[int, cio.Image]
     times: dict[int, int]
     clock_domain: str
+    metadata: Path | None = None
 
     @classmethod
     def read(cls, path, *, spec, io):
         del spec, io
+        poses = cio.read_images_bin(path / "images.bin")
+        require(len(poses) == count_header(path / "images.bin"), "duplicate image IDs")
         return cls(
-            cio.read_cameras_bin(path / "cameras.bin"),
-            cio.read_images_bin(path / "images.bin"),
+            read_cameras(path / "cameras.bin"),
+            poses,
             read_image_times(path / "times.bin"),
-            read_clock(path),
+            read_declared_clock(path),
+            path / "time_meta.json",
         )
 
     def validate(self, *, spec):
         del spec
         check_clock(self.clock_domain)
         require(
-            self.cameras.keys() == self.poses.keys() == self.times.keys(),
-            "camera coverage mismatch",
+            self.poses and self.poses.keys() == self.times.keys(), "camera time coverage mismatch"
         )
-        previous = -(2**63)
-        for index in range(1, len(self.poses) + 1):
-            require(index in self.poses, "noncanonical camera order")
-            camera, pose, ns = self.cameras[index], self.poses[index], self.times[index]
+        require(
+            all(uint(i, 32) and camera.id == i for i, camera in self.cameras.items()),
+            "invalid camera table IDs",
+        )
+        for iid, pose in self.poses.items():
             require(
-                camera.id == pose.id == pose.camera_id == index
-                and pose.name == f"pose_{index:016d}"
-                and pose.xys == []
-                and pose.point3D_ids == []
-                and int64(ns)
-                and ns >= previous,
-                "invalid independent camera row",
+                uint(iid, 32)
+                and pose.id == iid
+                and pose.camera_id in self.cameras
+                and int64(self.times[iid]),
+                "invalid timed camera row",
             )
-            check_pose(camera, pose)
-            previous = ns
+            check_pose(self.cameras[pose.camera_id], pose)
+
+    @cached_property
+    def ordered_ids(self):
+        return tuple(sorted(self.poses, key=lambda iid: (self.times[iid], iid)))
+
+    @classmethod
+    def element_type(cls):
+        return SingleCamera
+
+    def __len__(self):
+        return len(self.ordered_ids)
+
+    def at(self, position):
+        iid = self.ordered_ids[position]
+        pose = self.poses[iid]
+        return SingleCamera.from_pose(self.cameras[pose.camera_id], pose, self.times[iid])
+
+    def select(self, positions):
+        ids = [self.ordered_ids[position] for position in positions]
+        return replace(
+            self,
+            poses={iid: self.poses[iid] for iid in ids},
+            times={iid: self.times[iid] for iid in ids},
+        )
 
     def write(self, path, *, spec, io):
         del spec, io
@@ -201,4 +242,7 @@ class Cameras(HType):
         cio.write_cameras_bin(path / "cameras.bin", self.cameras)
         cio.write_images_bin(path / "images.bin", self.poses)
         sidecar.write_times_bin(path / "times.bin", self.times)
-        write_clock(path, self.clock_domain)
+        if self.metadata is None:
+            write_clock(path, self.clock_domain)
+        else:
+            shutil.copyfile(self.metadata, path / "time_meta.json")

@@ -1,12 +1,12 @@
 apiVersion: hololab.dev/v1
 kind: Type
 name: colmap4d
-version: 0.1.0
+version: 0.2.0
 codec: colmap4d_codec:TimedScene
 dependencies:
-  - colmap4d-cams@0.1.0
+  - colmap4d-cams@0.2.0
   - colmap4d-images@0.1.0
-  - colmap4d-point-cloud@0.1.0
+  - colmap4d-point-cloud@0.2.0
 preview:
   viewer: colmap4d
   member: sparse/0
@@ -17,3 +17,8 @@ preview_rule:
     viewer: colmap4d
     member: sparse/0
 preview_terminal: true
+array_access:
+  axis: frame
+  element: colmap4d@0.2.0
+  element_storage: dir
+  sliceable: true

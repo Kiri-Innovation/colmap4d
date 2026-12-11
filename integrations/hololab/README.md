@@ -1,25 +1,32 @@
 # HoloLab integration
 
-Add this directory as one HoloLab **Pack sources** entry to discover the four
-Colmap4D types under `types/` and the Split source under
-`algorithms/colmap4d-split/`. Run Split from a registry installation to
-materialize the four Type locks. Use the HoloLab client with Type Pack support.
-The algorithm needs the published `colmap4d` Python distribution (1.0.4 or
-later), NumPy and Pillow in its runtime environment.
+Install algorithms from a registry to resolve their exact Type Pack
+dependencies. The COLMAP4D Python distribution (1.0.4 or newer) supplies the
+binary format codecs. Logical array operations require a HoloLab node offering
+`logical-array-v1` and the same producer installation and type lock on both
+devices if a handle crosses devices.
 
-Publish the four `types/*` directories with `--publisher-scope col4d`,
-then publish `algorithms/colmap4d-split` as an Algorithm to the same
-isolated registry. Install `col4d/colmap4d-split@0.2.0` from that registry.
-Its input projection accepts the existing timed model layouts. Writing a
-full model via its codec preserves the source model bytes, including tracks.
-Split's independent component outputs retain their original track-free profile.
+- `colmap4d@0.2.0` exposes positions in increasing nanosecond exposure time.
+  Each position contains every image with that exact time and its reciprocal
+  single-source point tracks. Index and slice both write standalone COLMAP4D
+  directories with original calibration, image bytes, IDs, and point times.
+- `colmap4d-cams@0.2.0` orders camera observations by
+  `(timestamp_ns, IMAGE_ID)`. Index writes a
+  `colmap4d-single-cam@0.1.0` JSON file. Slice writes a camera component
+  with the selected image records and original time metadata.
+- `colmap4d-split@0.3.0` emits locked camera components, retaining the
+  independent component profile of Split 0.2.1. For an existing model or
+  camera-component producer without a Type Pack lock, connect the corresponding
+  `colmap4d-array-access` or `colmap4d-cams-array-access` node before
+  `builtin/get-index@0.2.0` or `builtin/slice@0.2.0`.
+- For per-camera batch consumers, `colmap4d-sample-cameras` explicitly
+  emits a physical camera array. Its zero-based `start` and positive
+  `interval` apply the same ordering as the camera codec.
 
-The four type definitions and their relative assets are copied from HoloLab's
-built-in Colmap4D definitions under Apache-2.0. Copyright (c) 2026 The HoloLab
-Authors. The Split source was moved from HoloLab under the same license.
-See the Colmap4D repository's [Apache-2.0 license](../../LICENSE).
+Release types in dependency order, then publish the algorithms. The point-cloud
+release updates its camera-codec dependency. The image and point-cloud codecs
+keep their existing data semantics.
 
-Keep HoloLab's built-in type definitions in sync while they serve as fallback.
-When this source is configured, its four definitions take precedence over the
-fallback and each type name has one effective definition. The released Split
-0.1.0 remains in HoloLab's history and community registry.
+The Type Pack definitions, preview assets and Split source originated in
+HoloLab under Apache-2.0. Copyright (c) 2026 The HoloLab Authors. See the
+[COLMAP4D license](../../LICENSE).

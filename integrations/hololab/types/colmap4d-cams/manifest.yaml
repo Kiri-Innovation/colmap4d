@@ -1,7 +1,7 @@
 apiVersion: hololab.dev/v1
 kind: Type
 name: colmap4d-cams
-version: 0.1.0
+version: 0.2.0
 codec: colmap4d_cams_codec:Cameras
 preview:
   viewer: colmap4d
@@ -19,3 +19,10 @@ preview_rule:
 preview_terminal: true
 summary: summary.py:summary
 summary_role: counts
+dependencies:
+  - colmap4d-single-cam@0.1.0
+array_access:
+  axis: camera
+  element: colmap4d-single-cam@0.1.0
+  element_storage: file
+  sliceable: true
