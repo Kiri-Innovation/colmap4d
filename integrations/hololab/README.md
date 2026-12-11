@@ -10,6 +10,13 @@ devices if a handle crosses devices.
   Each position contains every image with that exact time and its reciprocal
   single-source point tracks. Index and slice both write standalone COLMAP4D
   directories with original calibration, image bytes, IDs, and point times.
+- `colmap4d@0.3.0` exposes positions along the explicit `rig_group` axis using
+  `rig_groups.json`. Each position contains all camera observations in that rig
+  group with their original exposure times, `clock_domain`, alpha pixels,
+  tracks, and per-point `points_t`. Non-rig models without valid
+  `rig_groups.json` or `points_t` are explicitly rejected so exposure-group
+  indices never silently change meaning. Use `col4d/colmap4d-rig-array-access`
+  to bind historical rig models to `colmap4d@0.3.0`.
 - `colmap4d-cams@0.2.0` orders camera observations by
   `(timestamp_ns, IMAGE_ID)`. Index writes a
   `colmap4d-single-cam@0.1.0` JSON file. Slice writes a camera component

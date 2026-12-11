@@ -1,0 +1,33 @@
+apiVersion: hololab.dev/v1
+kind: Algorithm
+name: col4d/colmap4d-rig-array-access
+version: 0.1.0
+description: Bind an existing rig-grouped colmap4d model to the locked rig_group logical array codec.
+source_entry: bind.py
+category: reconstruction/colmap4d
+docs: >-
+  Validates an existing rig-grouped colmap4d model (including historical
+  rig-merge-colmap4d outputs) against colmap4d@0.3.0 and exposes logical
+  indexing, slicing, and length along the explicit rig_group axis. Rejects
+  non-rig or exposure-group models lacking valid rig_groups.json or points_t.
+inputs:
+  source:
+    tags: [colmap4d]
+    storage: dir
+outputs:
+  value:
+    tags: [colmap4d]
+    storage: dir
+requires:
+  packages: [colmap4d>=1.0.6, numpy, Pillow]
+runtime:
+  env: colmap4d
+  gpu:
+    required: false
+exec:
+  typed:
+    api: 1
+    entry: bind.py:bind
+    type_packs:
+      source: colmap4d@0.3.0
+      value: colmap4d@0.3.0
