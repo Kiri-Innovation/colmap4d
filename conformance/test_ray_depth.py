@@ -267,8 +267,7 @@ def test_zero_dependency_core_works_without_numpy(tmp_path, monkeypatch):
 
 
 def test_legacy_point_map_policy_no_writer_and_explicit_gap(tmp_path):
-    """SDK exposes no point_map writer and refuses to guess legacy layouts."""
-    assert not any("write_point_map" in name for name in dir(colmap4d))
+    """ray_depth refuses to guess unknown legacy layouts (unified writer lives in point_map)."""
     assert not any("write_point_map" in name for name in dir(ray_depth))
 
     (tmp_path / "point_maps").mkdir()

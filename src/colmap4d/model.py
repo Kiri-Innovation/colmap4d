@@ -125,14 +125,19 @@ def load_model_view(
 def validate_full(model_dir: str | Path) -> list[validate.Problem]:
     """Run the complete validate suite, wiring the model's id sets (read zero-dep) so the
     dangling-id checks (Part I.D) actually fire, plus optional ``ray_grid``/``depth_map``
-    manifest and header checks when present. Compute status with ``validate.exit_code``.
+    and unified ``point_map`` manifest/header checks when present. Compute status with
+    ``validate.exit_code``.
 
     Only the id sets are needed, so observations and tracks are not read. A caller that
     already holds a :class:`ModelView` can call ``validate.validate`` with its id sets instead
     of re-reading the model."""
+    from colmap4d.point_map import validate_point_maps
     from colmap4d.ray_depth import validate_ray_depth
 
     base = read_base_model(model_dir, include_observations=False, include_tracks=False)
     problems = validate.validate(model_dir, image_ids=base.image_ids(), point_ids=base.point_ids())
     problems += validate_ray_depth(model_dir, base_model=base, check_arrays=False)
+    problems += validate_point_maps(
+        model_dir, base_model=base, check_arrays=False, include_legacy=False
+    )
     return problems

@@ -30,6 +30,7 @@ import math
 import os
 import re
 import struct
+import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -772,13 +773,40 @@ class LegacyPointMapView:
 
 
 # --------------------------------------------------------------------------- #
-# legacy point_map policy (read-only gap detection; NO writer!)
+# legacy point_map policy (read-only compatibility for v0 .npy; refuse unknown layouts)
 # --------------------------------------------------------------------------- #
+def _is_legacy_v0_point_maps_dir(model_dir: Path) -> bool:
+    idx_path = model_dir / "point_maps.json"
+    if not idx_path.is_file() or idx_path.is_symlink():
+        return False
+    try:
+        raw = json.loads(idx_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return (
+        isinstance(raw, dict)
+        and "extension" not in raw
+        and type(raw.get("version")) is int
+        and raw.get("version") == 1
+        and isinstance(raw.get("images"), dict)
+    )
+
+
 def detect_legacy_point_maps(model_dir: str | Path) -> LegacyPointMapReport:
-    """Detect unstandardized legacy ``point_map*`` sidecars without guessing their format."""
+    """Detect legacy ``point_map*`` sidecars (recognizing real v0 ``point_maps.json`` v1)."""
     d = Path(model_dir)
     candidates = ("point_map", "point_maps", "point_map.json", "point_maps.json")
     found = tuple(d / name for name in candidates if (d / name).exists())
+    if _is_legacy_v0_point_maps_dir(d):
+        return LegacyPointMapReport(
+            found_paths=found,
+            layout_known=True,
+            gap_reason=(
+                "Detected legacy v0 colmap4d.point_map layout "
+                "(point_maps.json version=1 + point_maps/<IMAGE_ID>.npy); "
+                "readable via colmap4d.point_map.load_point_map / read_point_map."
+            ),
+        )
     return LegacyPointMapReport(
         found_paths=found,
         layout_known=False,
@@ -794,19 +822,43 @@ def read_legacy_point_map(
 ) -> LegacyPointMapView:
     """Read-only compatibility hook for legacy experimental XYZ ``point_map`` artifacts.
 
-    Because no real experimental ``point_maps`` layout exists in this repository, calling
-    this function with ``reader=None`` raises :class:`LegacyPointMapLayoutUnavailableError`
-    rather than guessing a format. Callers that possess an external legacy layout can pass
-    a read-only ``reader(model_dir: Path, image_id: int)`` returning either:
+    When ``reader=None``:
+    - If ``model_dir`` contains a verified legacy v0 ``point_maps.json`` (``version = 1``),
+      reads ``point_maps/<IMAGE_ID>.npy`` via :func:`colmap4d.point_map.load_point_map`.
+    - Otherwise raises :class:`LegacyPointMapLayoutUnavailableError` rather than guessing
+      an unknown layout.
+
+    Callers with another external legacy layout may pass an explicit read-only
+    ``reader(model_dir: Path, image_id: int)`` returning either:
       - ``local_xyz`` array of shape ``(H, W, 3)``, or
       - ``(local_xyz, valid_mask)`` or ``(local_xyz, valid_mask, confidence)`` tuple, or
       - a :class:`LegacyPointMapView`.
     """
     iid = _check_uint32(image_id, "image_id")
+    d = Path(model_dir)
     if reader is None:
+        if _is_legacy_v0_point_maps_dir(d):
+            np = _require_numpy()
+            from colmap4d.point_map import load_point_map
+
+            arr = load_point_map(d, iid, mmap_mode="r")
+            if arr is None:
+                raise KeyError(f"image_id {iid} not indexed in legacy v0 {d / 'point_maps.json'}")
+            xyz = np.array(arr, copy=True)
+            mm = getattr(arr, "_mmap", None)
+            if mm is not None:
+                mm.close()
+            mask = np.all(np.isfinite(xyz), axis=-1)
+            return LegacyPointMapView(
+                image_id=iid,
+                local_xyz=xyz,
+                valid_mask=mask,
+                confidence=None,
+                source_path=d / "point_maps" / f"{iid}.npy",
+            )
         raise LegacyPointMapLayoutUnavailableError(LEGACY_POINT_MAP_GAP_REASON)
     np = _require_numpy()
-    result = reader(Path(model_dir), iid)
+    result = reader(d, iid)
     if isinstance(result, LegacyPointMapView):
         view = result
     elif isinstance(result, tuple):
@@ -1545,7 +1597,13 @@ def write_depth_map_file(
     confidence: Any | None = None,
     dtype: str | None = None,
 ) -> Path:
-    """Write one binary ``.c4dep`` file (little-endian, aligned float arrays)."""
+    """Deprecated standalone ``.c4dep`` writer; new writes should use unified ``point_map``."""
+    warnings.warn(
+        "write_depth_map_file() is deprecated: new writes should use unified "
+        "colmap4d.write_point_map_file(..., fields=('D',)) instead of standalone .c4dep files.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     np = _require_numpy()
     iid = _check_uint32(image_id, "image_id")
     cid = _check_uint32(camera_id, "camera_id")
@@ -1737,7 +1795,13 @@ def write_depth_map(
     extra: Mapping[str, Any] | None = None,
     check_ray_grid: bool = True,
 ) -> DepthMapMeta:
-    """Write one per-image depth map binary file and upsert its entry in ``depth_maps.json``."""
+    """Deprecated standalone ``depth_map`` writer; new writes should use unified ``point_map``."""
+    warnings.warn(
+        "write_depth_map() is deprecated: new writes should use unified "
+        "colmap4d.write_unified_point_map(..., fields=('D',)) instead of standalone depth_maps.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     np = _require_numpy()
     iid = _check_uint32(image_id, "image_id")
     cid = _check_uint32(camera_id, "camera_id")

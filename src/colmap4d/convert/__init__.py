@@ -17,12 +17,16 @@ from colmap4d.convert.per_frame_colmap import convert_per_frame_colmap
 from colmap4d.convert.pi4_local_xyz import (
     Pi4LocalXyzFrame,
     convert_pi4_frame_local_xyz,
+    convert_pi4_frame_to_point_map,
     convert_pi4_sequence_local_xyz,
+    convert_pi4_sequence_to_point_map,
 )
 
 __all__ = [
     "Pi4LocalXyzFrame",
     "convert_per_frame_colmap",
     "convert_pi4_frame_local_xyz",
+    "convert_pi4_frame_to_point_map",
     "convert_pi4_sequence_local_xyz",
+    "convert_pi4_sequence_to_point_map",
 ]
