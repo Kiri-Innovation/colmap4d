@@ -6,6 +6,15 @@ README "Versioning" section). Each entry is tagged by category:
 - **clarification** — wording/structure only; no conformant behavior changes.
 - **normative change** — changes an obligation or behavior (a conformant reader/writer may need updating).
 
+## Optional extensions (additive to frozen v1.0)
+
+- **[additive optional extension]** **`ray_grid` + `depth_map` (v1)** in
+  [`spec/extensions/ray-grid-depth-map-v1.md`](extensions/ray-grid-depth-map-v1.md). Adds
+  optional per-camera / per-image ray grids (`ray_grids.json` + `.c4ray`, supporting explicit
+  `z_normalized` 2-channel and `unit_xyz` 3-channel encodings) and per-image depth maps
+  (`depth_maps.json` + `.c4dep`, supporting `z_depth` and `ray_distance`, optional `valid_mask`
+  and `confidence`). No frozen v1.0 rule or golden is modified.
+
 ## 1.0 — spec frozen
 
 Part I (I.A–I.E) and the conformance goldens in `conformance/golden/` are now **normative and
