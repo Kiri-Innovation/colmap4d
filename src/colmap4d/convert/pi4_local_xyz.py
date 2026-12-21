@@ -64,6 +64,10 @@ class Pi4LocalXyzFrame:
     origins: Any | None = None  # optional (H, W, 3) non-central ray origins
     ray_grid_id: str | None = None
     rgb: Any | None = None  # optional (H, W, 3) uint8 [0, 255] or float32 [0.0, 1.0]
+    time_ns: int | None = None  # optional independent int64 ns time center
+    time_source: str | None = None  # "explicit" | "inherit_image" | "none"
+    clock_domain: str | None = None
+    time_convention: str | None = None
 
 
 def _derivation_metadata(
@@ -410,6 +414,10 @@ def convert_pi4_frame_to_point_map(
         xyz_depth_consistency=xyz_depth_consistency,
         meters_per_unit=meters_per_unit,
         length_unit=length_unit,
+        time_ns=frame.time_ns,
+        time_source=frame.time_source,
+        clock_domain=frame.clock_domain,
+        time_convention=frame.time_convention,
         provenance=PI4_DERIVED_PROVENANCE if need_ray_grid else "pi4_local_xyz",
         extra=pm_extra,
         check_ray_grid=need_ray_grid,

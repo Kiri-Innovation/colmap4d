@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 import colmap4d
-from colmap4d import colmap_io, model, point_map, ray_depth, validate
+from colmap4d import colmap_io, model, point_map, ray_depth, sidecar, validate
 from colmap4d.colmap_io import BaseModel, Camera, Image
 from colmap4d.convert.pi4_local_xyz import (
     Pi4LocalXyzFrame,
@@ -23,16 +23,22 @@ from colmap4d.point_map import (
     POINT_MAP_EXT_NAME,
     POINT_MAP_MAGIC,
     POINT_MAP_MANIFEST_VERSION,
+    PointMapMeta,
     camera_to_ray_grid,
+    group_point_map_times_by_clock_domain,
     lift_point_map_pixels_world_xyz,
     lift_point_map_to_local_xyz,
     lift_point_map_to_world_xyz,
     load_point_maps_manifest,
     normalize_point_map_fields,
+    point_maps_t0_ns,
     read_point_map,
     read_point_map_file,
     read_point_map_header,
     read_point_map_with_ray_grid,
+    rebase_point_map_time_seconds_f32,
+    resolve_point_map_time,
+    resolve_point_maps_times,
     sample_point_map_pixels,
     unproject_camera_pixels,
     validate_point_maps,
@@ -946,3 +952,378 @@ def test_per_image_random_access_opens_only_requested_c4pm(tmp_path):
     with read_point_map(tmp_path, 2, mmap_mode="r") as pm2:
         assert math.isclose(float(pm2.xyz[0, 0, 0]), 2.0)
     assert POINT_MAP_MAGIC == b"C4DPMAP\x00"
+
+
+# --------------------------------------------------------------------------- #
+# 10. Observation identity & independent per-point_map time centers
+# --------------------------------------------------------------------------- #
+def test_point_map_explicit_inherited_missing_none_times_and_precedence(tmp_path):
+    h, w = 4, 4
+    dom = PixelDomain.identity(w, h)
+    base = _make_base_model(
+        tmp_path,
+        width=w,
+        height=h,
+        images={
+            1: Image(1, "f1.png", 1, [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [], []),
+            2: Image(2, "f2.png", 1, [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [], []),
+            3: Image(3, "f3.png", 1, [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [], []),
+            4: Image(4, "f4.png", 1, [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [], []),
+            5: Image(5, "f5.png", 1, [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [], []),
+        },
+    )
+    # Image 1, 2, 3, 5 carry image timestamps; image 4 is deliberately absent from times.bin.
+    t_epoch = 1_700_000_000_000_000_000
+    sidecar.write_times_bin(
+        tmp_path / "times.bin",
+        {
+            1: t_epoch + 100_000_000,
+            2: t_epoch + 200_000_000,
+            3: t_epoch + 300_000_000,
+            5: t_epoch + 500_000_000,
+        },
+    )
+    sidecar.write_time_meta(
+        tmp_path / "time_meta.json",
+        {
+            "colmap4d_spec": "1.0",
+            "time_unit": "ns",
+            "time_convention": "mid_exposure",
+            "clock_domain": "utc_ntp",
+        },
+    )
+    xyz = np.ones((h, w, 3), dtype=np.float32)
+
+    # Image 1: inherits associated image time
+    write_unified_point_map(
+        tmp_path,
+        image_id=1,
+        camera_id=1,
+        pixel_domain=dom,
+        xyz=xyz,
+        manifest_clock_domain="utc_ntp",
+        manifest_time_convention="mid_exposure",
+    )
+    # Image 2: explicit independent time center DIFFERING from image 2 time (+25 ms shift)
+    write_unified_point_map(
+        tmp_path,
+        image_id=2,
+        camera_id=1,
+        pixel_domain=dom,
+        xyz=xyz,
+        time_ns=t_epoch + 225_000_000,
+        clock_domain="utc_ntp",
+        time_convention="window_center",
+    )
+    # Image 3: explicit time_source="none" -> MUST NOT inherit image 3's timestamp or default to 0
+    write_unified_point_map(
+        tmp_path,
+        image_id=3,
+        camera_id=1,
+        pixel_domain=dom,
+        xyz=xyz,
+        time_source="none",
+    )
+    # Image 4: inherit_image, but image 4 is absent from times.bin -> resolves to missing (None)
+    write_unified_point_map(
+        tmp_path,
+        image_id=4,
+        camera_id=1,
+        pixel_domain=dom,
+        xyz=xyz,
+        time_source="inherit_image",
+    )
+    # Image 5: explicit time_ns inheriting manifest default clock_domain/time_convention
+    write_unified_point_map(
+        tmp_path,
+        image_id=5,
+        camera_id=1,
+        pixel_domain=dom,
+        xyz=xyz,
+        time_ns=t_epoch + 500_000_000,
+    )
+
+    resolved = resolve_point_maps_times(tmp_path, base_model=base)
+    assert resolved[1].observation_identity == (1, 1)
+    assert resolved[1].source == "inherited_image"
+    assert resolved[1].time_ns == t_epoch + 100_000_000
+    assert resolved[1].clock_domain == "utc_ntp"
+    assert resolved[1].differs_from_image_time is False
+
+    # Explicit point_map time wins over image time and flags differs_from_image_time=True
+    assert resolved[2].source == "explicit"
+    assert resolved[2].time_ns == t_epoch + 225_000_000
+    assert resolved[2].image_time_ns == t_epoch + 200_000_000
+    assert resolved[2].clock_domain == "utc_ntp"
+    assert resolved[2].time_convention == "window_center"
+    assert resolved[2].domain_matches_image is True
+    assert resolved[2].differs_from_image_time is True
+
+    # Explicitly untimed != missing != 0
+    assert resolved[3].source == "none"
+    assert resolved[3].time_ns is None
+    assert resolved[3].image_time_ns == t_epoch + 300_000_000
+    assert rebase_point_map_time_seconds_f32(resolved[3], t_epoch) is None
+
+    # Inherit requested but image absent from times.bin -> missing (None, NOT 0)
+    assert resolved[4].source == "missing"
+    assert resolved[4].time_ns is None
+    assert rebase_point_map_time_seconds_f32(resolved[4], t_epoch) is None
+
+    # Explicit time matching image time inherits manifest default clock_domain/time_convention
+    assert resolved[5].source == "explicit"
+    assert resolved[5].time_ns == t_epoch + 500_000_000
+    assert resolved[5].clock_domain == "utc_ntp"
+    assert resolved[5].time_convention == "mid_exposure"
+    assert resolved[5].differs_from_image_time is False
+
+    # Rebase & derived t0_ns on the shared utc_ntp domain
+    t0 = point_maps_t0_ns(resolved)
+    assert t0 == t_epoch + 100_000_000
+    assert rebase_point_map_time_seconds_f32(
+        resolved[1], t0, expected_clock_domain="utc_ntp"
+    ) == pytest.approx(0.0)
+    assert rebase_point_map_time_seconds_f32(
+        resolved[2], t0, expected_clock_domain="utc_ntp"
+    ) == pytest.approx(0.125)
+    assert rebase_point_map_time_seconds_f32(
+        resolved[5], t0, expected_clock_domain="utc_ntp"
+    ) == pytest.approx(0.4)
+
+    # Validation: no errors; only image 4 (inherit_image missing from times) emits a warning;
+    # image 2 (explicit independent time on same domain) emits ZERO warnings.
+    probs = validate_point_maps(tmp_path, base_model=base, check_arrays=False)
+    assert validate.exit_code(probs) == 0
+    codes = [p.code for p in probs]
+    assert codes == ["point_map.inherited_image_time_missing"]
+
+    # Loaded PointMap object surfaces observation_identity & time attributes directly
+    with read_point_map(tmp_path, 2, base_model=base) as pm2:
+        assert pm2.observation_identity == (2, 1)
+        assert pm2.time_ns == t_epoch + 225_000_000
+        assert pm2.time_source == "explicit"
+        assert pm2.clock_domain == "utc_ntp"
+        assert pm2.time_convention == "window_center"
+
+
+def test_point_map_clock_domain_non_merging_dangling_and_zero_time(tmp_path):
+    h, w = 4, 4
+    dom = PixelDomain.identity(w, h)
+    base = _make_base_model(
+        tmp_path,
+        width=w,
+        height=h,
+        images={
+            1: Image(1, "v1_f1.png", 1, [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [], []),
+            2: Image(2, "v2_f1.png", 1, [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [], []),
+            3: Image(3, "v3_f1.png", 1, [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [], []),
+        },
+    )
+    sidecar.write_times_bin(tmp_path / "times.bin", {1: 1000, 2: 2000})
+    sidecar.write_time_meta(
+        tmp_path / "time_meta.json",
+        {
+            "colmap4d_spec": "1.0",
+            "time_unit": "ns",
+            "time_convention": "mid_exposure",
+            "clock_domain": "video_a:pts",
+        },
+    )
+    xyz = np.ones((h, w, 3), dtype=np.float32)
+
+    # Image 1: explicit time_ns=0 on video_a:pts (0 is a real timestamp, NOT missing!)
+    write_unified_point_map(
+        tmp_path,
+        image_id=1,
+        camera_id=1,
+        pixel_domain=dom,
+        xyz=xyz,
+        time_ns=0,
+        clock_domain="video_a:pts",
+        time_convention="mid_exposure",
+    )
+    # Image 2: explicit time on a DIFFERENT clock domain (video_b:pts)
+    write_unified_point_map(
+        tmp_path,
+        image_id=2,
+        camera_id=1,
+        pixel_domain=dom,
+        xyz=xyz,
+        time_ns=500,
+        clock_domain="video_b:pts",
+        time_convention="mid_exposure",
+    )
+    # Image 3: explicit time with UNDECLARED clock_domain (must NOT copy time_meta's video_a:pts)
+    write_unified_point_map(
+        tmp_path,
+        image_id=3,
+        camera_id=1,
+        pixel_domain=dom,
+        xyz=xyz,
+        time_ns=700,
+    )
+    # Image 99: dangling image with an earlier negative timestamp on video_a:pts
+    write_unified_point_map(
+        tmp_path,
+        image_id=99,
+        camera_id=1,
+        pixel_domain=dom,
+        xyz=xyz,
+        time_ns=-999_999,
+        clock_domain="video_a:pts",
+    )
+
+    resolved = resolve_point_maps_times(tmp_path, base_model=base)
+    assert 99 not in resolved  # dangling dropped when base_model provided
+    assert resolved[1].time_ns == 0 and resolved[1].source == "explicit"
+    assert resolved[2].clock_domain == "video_b:pts"
+    assert resolved[2].domain_matches_image is False
+    assert resolved[3].clock_domain is None  # never silently copied from time_meta
+
+    # Refuses to compute a single t0_ns across mixed clock domains!
+    with pytest.raises(ValueError, match="distinct clock domains"):
+        point_maps_t0_ns(resolved)
+
+    # Partitioning by clock_domain keeps every domain isolated and derives exact per-domain t0
+    grouped = group_point_map_times_by_clock_domain(resolved)
+    assert set(grouped.keys()) == {"video_a:pts", "video_b:pts", None}
+    assert point_maps_t0_ns(resolved, clock_domain="video_a:pts") == 0
+    assert point_maps_t0_ns(resolved, clock_domain="video_b:pts") == 500
+
+    # Cross-domain rebase is explicitly rejected
+    with pytest.raises(ValueError, match="refusing cross-domain rebase"):
+        rebase_point_map_time_seconds_f32(resolved[2], 0, expected_clock_domain="video_a:pts")
+
+    # Validation surfaces all three warnings clearly without crashing
+    probs = validate_point_maps(tmp_path, base_model=base)
+    codes = {p.code for p in probs}
+    assert "point_map.clock_domain_differs_from_model" in codes
+    assert "point_map.time_clock_domain_absent" in codes
+    assert "point_map.mixed_clock_domains" in codes
+    assert "point_map.dangling_image" in codes
+
+
+def test_point_map_time_validation_guards_and_backward_compat(tmp_path, monkeypatch):
+    h, w = 4, 4
+    dom = PixelDomain.identity(w, h)
+    xyz = np.ones((h, w, 3), dtype=np.float32)
+
+    # Reject bool, float, out-of-range int64, and contradictory time_source combinations
+    for bad_t in (True, 1.5, "100", 1 << 63, -(1 << 63) - 1):
+        with pytest.raises(ValueError):
+            PointMapMeta(
+                image_id=1,
+                path="point_maps/image_1.c4pm",
+                fields=("X", "Y", "Z"),
+                pixel_domain=dom,
+                time_ns=bad_t,
+            )
+
+    with pytest.raises(ValueError, match="time_ns is required"):
+        PointMapMeta(
+            image_id=1,
+            path="point_maps/image_1.c4pm",
+            fields=("X", "Y", "Z"),
+            pixel_domain=dom,
+            time_source="explicit",
+            time_ns=None,
+        )
+    with pytest.raises(ValueError, match="time_ns must be None"):
+        PointMapMeta(
+            image_id=1,
+            path="point_maps/image_1.c4pm",
+            fields=("X", "Y", "Z"),
+            pixel_domain=dom,
+            time_source="none",
+            time_ns=0,
+        )
+    with pytest.raises(ValueError, match="time_ns must be None"):
+        PointMapMeta(
+            image_id=1,
+            path="point_maps/image_1.c4pm",
+            fields=("X", "Y", "Z"),
+            pixel_domain=dom,
+            time_source="inherit_image",
+            time_ns=123,
+        )
+    with pytest.raises(ValueError, match="clock_domain"):
+        PointMapMeta(
+            image_id=1,
+            path="point_maps/image_1.c4pm",
+            fields=("X", "Y", "Z"),
+            pixel_domain=dom,
+            time_source="none",
+            clock_domain="utc_ntp",
+        )
+
+    # Boundary signed int64 values roundtrip cleanly
+    d_bounds = tmp_path / "int64_bounds"
+    write_unified_point_map(
+        d_bounds,
+        image_id=1,
+        pixel_domain=dom,
+        xyz=xyz,
+        time_ns=-(1 << 63),
+        clock_domain="monotonic",
+    )
+    write_unified_point_map(
+        d_bounds,
+        image_id=2,
+        pixel_domain=dom,
+        xyz=xyz,
+        time_ns=(1 << 63) - 1,
+        clock_domain="monotonic",
+    )
+    m_bounds = load_point_maps_manifest(d_bounds)
+    assert m_bounds.point_maps[1].time_ns == -(1 << 63)
+    assert m_bounds.point_maps[2].time_ns == (1 << 63) - 1
+
+    # Conflicting manifest_clock_domain on upsert rejected
+    d_mconf = tmp_path / "mconf"
+    write_unified_point_map(
+        d_mconf,
+        image_id=1,
+        pixel_domain=dom,
+        xyz=xyz,
+        manifest_clock_domain="domain_a",
+    )
+    with pytest.raises(ValueError, match="never merge distinct clock domains"):
+        write_unified_point_map(
+            d_mconf,
+            image_id=2,
+            pixel_domain=dom,
+            xyz=xyz,
+            manifest_clock_domain="domain_b",
+        )
+
+    # Backward compatibility: pre-timestamp v2 manifest (like 7bb13fd without time_* keys)
+    d_old_v2 = tmp_path / "old_v2"
+    write_unified_point_map(d_old_v2, image_id=1, camera_id=1, pixel_domain=dom, xyz=xyz)
+    pm_json = d_old_v2 / "point_maps.json"
+    raw = json.loads(pm_json.read_text(encoding="utf-8"))
+    raw.pop("time_unit", None)
+    raw["point_maps"]["1"].pop("time_source", None)
+    pm_json.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+    sidecar.write_times_bin(d_old_v2 / "times.bin", {1: 42_000_000})
+    sidecar.write_time_meta(
+        d_old_v2 / "time_meta.json",
+        {"time_convention": "mid_exposure", "clock_domain": "cam_pts"},
+    )
+
+    # Verify zero-dep resolution works with NumPy blocked
+    real_import = builtins.__import__
+
+    def _block_numpy(name, *args, **kwargs):
+        if name == "numpy" or name.startswith("numpy."):
+            raise ImportError("blocked numpy")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_numpy)
+    old_m = load_point_maps_manifest(d_old_v2)
+    assert old_m.point_maps[1].time_source == "inherit_image"
+    assert old_m.point_maps[1].time_ns is None
+    rt = resolve_point_map_time(old_m.point_maps[1], manifest=old_m, model_dir=d_old_v2)
+    assert rt.source == "inherited_image"
+    assert rt.time_ns == 42_000_000
+    assert rt.clock_domain == "cam_pts"
+    assert point_maps_t0_ns({1: rt}) == 42_000_000

@@ -77,6 +77,9 @@
   "axes": "+X right, +Y down, +Z forward",
   "length_unit": "meter",
   "meters_per_unit": 1.0,
+  "time_unit": "ns",
+  "clock_domain": "utc_ntp",
+  "time_convention": "mid_exposure",
   "point_maps": {
     "1": {
       "image_id": 1,
@@ -105,11 +108,36 @@
       "meters_per_unit": 1.0,
       "has_valid_mask": true,
       "has_confidence": false,
+      "time_source": "explicit",
+      "time_ns": 80000000,
+      "clock_domain": "utc_ntp",
+      "time_convention": "mid_exposure",
       "provenance": "derived_from_local_xyz"
     }
   }
 }
 ```
+
+- **Observation Identity & Independent Time Center (reuses COLMAP4D Part I.B / I.C):**
+  - Each `point_map` records its **observation identity** `(image_id, camera_id)` (camera × instant,
+    keyed by COLMAP `IMAGE_ID`).
+  - Each `point_map` also records its own **time center** with explicit tri-state `time_source`:
+    - `"explicit"`: carries its own signed `int64` nanosecond timestamp `time_ns` (may equal or
+      differ from `times[image_id]`). Takes strict precedence over `times[image_id]`. Optional
+      `clock_domain` and `time_convention` declare its time axis (falling back to manifest-level
+      `clock_domain`/`time_convention`, never silently copying `time_meta.json` when undeclared).
+    - `"inherit_image"` (default when omitted, preserving backward compatibility with previously
+      written v2, legacy v0 `.npy`, and legacy v1 `.c4dep` data): inherits `times[image_id]` and
+      `time_meta.json` when present; if `times[image_id]` is absent, resolves to `time_ns = None`
+      with `source = "missing"` (**never** defaults to `0`).
+    - `"none"`: explicitly untimed (`time_ns = None`, `source = "none"`), never inherits
+      `times[image_id]` and never defaults to `0`.
+  - **Clock-domain non-merging rule:** Consumers MUST NOT assume cross-video/cross-model clock
+    sharing and MUST NOT merge timestamps from distinct `clock_domain`s (including mixing a
+    declared domain with undeclared `None`). `point_maps_t0_ns(...)` rejects mixed domains with
+    `ValueError`; use `group_point_map_times_by_clock_domain(...)` to partition first.
+  - All new manifest time fields are **additive and optional**; `.c4pm` binary header v1 (40 bytes)
+    is unchanged so existing `.c4pm` files remain 100% compatible.
 
 - **Geometry `dtype`:** `"float32"` (`<f4`) or `"float64"` (`<f8`), applied to `X, Y, Z, D` and
   optional `confidence`.

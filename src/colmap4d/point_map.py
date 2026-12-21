@@ -49,6 +49,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn
 
+from colmap4d import sidecar
 from colmap4d.colmap_io import BaseModel, Camera, Image
 from colmap4d.ray_depth import (
     COORDINATE_AXES,
@@ -96,6 +97,10 @@ POINT_MAP_COLOR_RANGES = {
 }
 POINT_MAP_COLOR_SPACES = ("srgb", "linear")
 POINT_MAP_XYZ_DEPTH_POLICIES = ("strict", "prefer_xyz", "prefer_depth")
+POINT_MAP_TIME_SOURCES = ("inherit_image", "explicit", "none")
+POINT_MAP_TIME_UNIT = "ns"
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
 SUPPORTED_CAMERA_UNPROJECTION_MODELS = (
     "SIMPLE_PINHOLE",
     "PINHOLE",
@@ -178,24 +183,32 @@ __all__ = [
     "POINT_MAP_FIELDS",
     "POINT_MAP_MAGIC",
     "POINT_MAP_MANIFEST_VERSION",
+    "POINT_MAP_TIME_SOURCES",
+    "POINT_MAP_TIME_UNIT",
     "POINT_MAP_XYZ_DEPTH_POLICIES",
     "SUPPORTED_CAMERA_UNPROJECTION_MODELS",
     "PointMap",
     "PointMapHeader",
     "PointMapMeta",
     "PointMapsManifest",
+    "ResolvedPointMapTime",
     "camera_to_ray_grid",
     "check_point_map_ray_grid_compatibility",
+    "group_point_map_times_by_clock_domain",
     "lift_point_map_pixels_local_xyz",
     "lift_point_map_pixels_world_xyz",
     "lift_point_map_to_local_xyz",
     "lift_point_map_to_world_xyz",
     "load_point_maps_manifest",
     "normalize_point_map_fields",
+    "point_maps_t0_ns",
     "read_point_map",
     "read_point_map_file",
     "read_point_map_header",
     "read_point_map_with_ray_grid",
+    "rebase_point_map_time_seconds_f32",
+    "resolve_point_map_time",
+    "resolve_point_maps_times",
     "sample_point_map_pixels",
     "unproject_camera_pixels",
     "validate_point_maps",
@@ -814,6 +827,65 @@ def _validate_color_meta(
     return color_dtype, resolved_range, resolved_space
 
 
+def _validate_int64_ns(value: Any, context: str) -> int:
+    if _is_bool_like(value) or not isinstance(value, numbers.Integral):
+        raise ValueError(
+            f"{context}: expected signed int64 integer nanoseconds, got {type(value).__name__}"
+        )
+    ival = int(value)
+    if ival < _INT64_MIN or ival > _INT64_MAX:
+        raise ValueError(
+            f"{context}: int64 nanosecond timestamp out of range [{_INT64_MIN}, {_INT64_MAX}]: "
+            f"{ival}"
+        )
+    return ival
+
+
+def _validate_optional_time_str(value: Any, context: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{context}: expected non-empty string or None, got {value!r}")
+    return value
+
+
+def _validate_entry_time_fields(
+    time_ns: Any,
+    time_source: str | None,
+    clock_domain: Any,
+    time_convention: Any,
+) -> tuple[int | None, str, str | None, str | None]:
+    resolved_domain = _validate_optional_time_str(clock_domain, "point_map.clock_domain")
+    resolved_conv = _validate_optional_time_str(time_convention, "point_map.time_convention")
+    if time_source is None:
+        resolved_source = "explicit" if time_ns is not None else "inherit_image"
+    else:
+        if time_source not in POINT_MAP_TIME_SOURCES:
+            raise ValueError(
+                f"point_map.time_source must be one of {POINT_MAP_TIME_SOURCES}, "
+                f"got {time_source!r}"
+            )
+        resolved_source = time_source
+
+    if resolved_source == "explicit":
+        if time_ns is None:
+            raise ValueError("point_map.time_ns is required when time_source='explicit'")
+        resolved_ns: int | None = _validate_int64_ns(time_ns, "point_map.time_ns")
+        return resolved_ns, resolved_source, resolved_domain, resolved_conv
+
+    if time_ns is not None:
+        raise ValueError(
+            f"point_map.time_ns must be None when time_source={resolved_source!r} "
+            "(use time_source='explicit' for an independent point_map timestamp)"
+        )
+    if resolved_domain is not None or resolved_conv is not None:
+        raise ValueError(
+            f"point_map.clock_domain and time_convention must be None when "
+            f"time_source={resolved_source!r}"
+        )
+    return None, resolved_source, None, None
+
+
 # --------------------------------------------------------------------------- #
 # Unified data models (zero-dep)
 # --------------------------------------------------------------------------- #
@@ -863,6 +935,10 @@ class PointMapMeta:
     meters_per_unit: float | None = None
     has_valid_mask: bool = False
     has_confidence: bool = False
+    time_ns: int | None = None
+    time_source: str | None = None
+    clock_domain: str | None = None
+    time_convention: str | None = None
     provenance: str | None = None
     source_format: str = "unified_v2"
     extra: dict[str, Any] = field(default_factory=dict)
@@ -913,6 +989,21 @@ class PointMapMeta:
             raise ValueError("has_valid_mask must be a bool")
         if not isinstance(self.has_confidence, bool):
             raise ValueError("has_confidence must be a bool")
+        tns, tsrc, tdom, tconv = _validate_entry_time_fields(
+            self.time_ns,
+            self.time_source,
+            self.clock_domain,
+            self.time_convention,
+        )
+        object.__setattr__(self, "time_ns", tns)
+        object.__setattr__(self, "time_source", tsrc)
+        object.__setattr__(self, "clock_domain", tdom)
+        object.__setattr__(self, "time_convention", tconv)
+
+    @property
+    def observation_identity(self) -> tuple[int, int | None]:
+        """Observation identity ``(image_id, camera_id)`` (camera × instant)."""
+        return (self.image_id, self.camera_id)
 
     @property
     def has_xyz(self) -> bool:
@@ -952,6 +1043,13 @@ class PointMapMeta:
             out["xyz_depth_consistency"] = self.xyz_depth_consistency
         if self.ray_grid_id is not None:
             out["ray_grid_id"] = self.ray_grid_id
+        out["time_source"] = self.time_source
+        if self.time_ns is not None:
+            out["time_ns"] = self.time_ns
+        if self.clock_domain is not None:
+            out["clock_domain"] = self.clock_domain
+        if self.time_convention is not None:
+            out["time_convention"] = self.time_convention
         if self.provenance is not None:
             out["provenance"] = self.provenance
         return out
@@ -976,6 +1074,10 @@ class PointMapMeta:
             "meters_per_unit",
             "has_valid_mask",
             "has_confidence",
+            "time_ns",
+            "time_source",
+            "clock_domain",
+            "time_convention",
             "provenance",
         }
         for req in ("image_id", "path", "fields", "dtype", "pixel_domain", "has_valid_mask"):
@@ -998,6 +1100,10 @@ class PointMapMeta:
             meters_per_unit=data.get("meters_per_unit"),
             has_valid_mask=data["has_valid_mask"],
             has_confidence=data.get("has_confidence", False),
+            time_ns=data.get("time_ns"),
+            time_source=data.get("time_source"),
+            clock_domain=data.get("clock_domain"),
+            time_convention=data.get("time_convention"),
             provenance=data.get("provenance"),
             source_format="unified_v2",
             extra=extra,
@@ -1012,8 +1118,40 @@ class PointMapsManifest:
     length_unit: str = DEFAULT_LENGTH_UNIT
     meters_per_unit: float | None = None
     coordinate_frame: str = COORDINATE_FRAME
+    time_unit: str = POINT_MAP_TIME_UNIT
+    clock_domain: str | None = None
+    time_convention: str | None = None
     source_format: str = "unified_v2"
     skipped_legacy_image_ids: dict[int, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ResolvedPointMapTime:
+    """Resolved observation identity + time center for one ``point_map`` (reuses COLMAP4D I.B/I.C).
+
+    ``source`` cleanly distinguishes all four cases:
+    - ``"explicit"``: independent ``PointMapMeta.time_ns`` (takes precedence over image time).
+    - ``"inherited_image"``: inherited from COLMAP4D ``times[image_id]`` + ``time_meta.json``.
+    - ``"missing"``: ``time_source="inherit_image"`` but ``times[image_id]`` is absent (``None``).
+    - ``"none"``: ``time_source="none"`` (explicitly untimed; never inherits image time or ``0``).
+    """
+
+    image_id: int
+    camera_id: int | None
+    time_ns: int | None
+    source: str
+    clock_domain: str | None = None
+    time_convention: str | None = None
+    time_unit: str = POINT_MAP_TIME_UNIT
+    image_time_ns: int | None = None
+    image_clock_domain: str | None = None
+    image_time_convention: str | None = None
+    domain_matches_image: bool | None = None
+    differs_from_image_time: bool = False
+
+    @property
+    def observation_identity(self) -> tuple[int, int | None]:
+        return (self.image_id, self.camera_id)
 
 
 @dataclass
@@ -1053,6 +1191,27 @@ class PointMap:
     @property
     def shape(self) -> tuple[int, int]:
         return (self.meta.pixel_domain.height, self.meta.pixel_domain.width)
+
+    @property
+    def observation_identity(self) -> tuple[int, int | None]:
+        return self.meta.observation_identity
+
+    @property
+    def time_ns(self) -> int | None:
+        return self.meta.time_ns
+
+    @property
+    def time_source(self) -> str:
+        assert self.meta.time_source is not None
+        return self.meta.time_source
+
+    @property
+    def clock_domain(self) -> str | None:
+        return self.meta.clock_domain
+
+    @property
+    def time_convention(self) -> str | None:
+        return self.meta.time_convention
 
     def close(self) -> None:
         if not self._memmaps:
@@ -1352,6 +1511,15 @@ def _read_unified_point_maps_json(path: Path) -> PointMapsManifest:
     if not isinstance(length_unit, str) or not length_unit:
         raise ValueError(f"{path}: invalid length_unit {length_unit!r}")
     top_mpu = _validate_meters_per_unit(raw.get("meters_per_unit"), f"{path}: meters_per_unit")
+    time_unit = raw.get("time_unit", POINT_MAP_TIME_UNIT)
+    if time_unit != POINT_MAP_TIME_UNIT:
+        raise ValueError(
+            f"{path}: unsupported time_unit {time_unit!r} (expected {POINT_MAP_TIME_UNIT!r})"
+        )
+    top_clock_domain = _validate_optional_time_str(raw.get("clock_domain"), f"{path}: clock_domain")
+    top_time_conv = _validate_optional_time_str(
+        raw.get("time_convention"), f"{path}: time_convention"
+    )
     entries = raw.get("point_maps")
     if not isinstance(entries, dict):
         raise ValueError(f"{path}: 'point_maps' must be a JSON object")
@@ -1369,6 +1537,9 @@ def _read_unified_point_maps_json(path: Path) -> PointMapsManifest:
         length_unit=length_unit,
         meters_per_unit=top_mpu,
         coordinate_frame=COORDINATE_FRAME,
+        time_unit=POINT_MAP_TIME_UNIT,
+        clock_domain=top_clock_domain,
+        time_convention=top_time_conv,
         source_format="unified_v2",
     )
 
@@ -1499,11 +1670,15 @@ def write_point_maps_manifest(
     *,
     length_unit: str = DEFAULT_LENGTH_UNIT,
     meters_per_unit: float | None = None,
+    clock_domain: str | None = None,
+    time_convention: str | None = None,
 ) -> Path:
     """Atomically write unified ``point_maps.json`` (``colmap4d.point_map``, version 2)."""
     if not isinstance(length_unit, str) or not length_unit:
         raise ValueError(f"invalid length_unit {length_unit!r}")
     top_mpu = _validate_meters_per_unit(meters_per_unit, "meters_per_unit")
+    top_domain = _validate_optional_time_str(clock_domain, "clock_domain")
+    top_conv = _validate_optional_time_str(time_convention, "time_convention")
     model_path = _validate_model_dir(model_dir)
     out = model_path / POINT_MAPS_JSON
     if out.is_symlink():
@@ -1525,8 +1700,13 @@ def write_point_maps_manifest(
         "axes": COORDINATE_AXES,
         "length_unit": length_unit,
         "meters_per_unit": top_mpu,
+        "time_unit": POINT_MAP_TIME_UNIT,
         "point_maps": {str(k): point_maps[k].to_dict() for k in sorted(point_maps)},
     }
+    if top_domain is not None:
+        payload["clock_domain"] = top_domain
+    if top_conv is not None:
+        payload["time_convention"] = top_conv
     index_bytes = (json.dumps(payload, indent=2, allow_nan=False) + "\n").encode("utf-8")
     tmp_path = _write_temp_file_and_fsync(
         model_path,
@@ -2372,6 +2552,12 @@ def write_unified_point_map(
     xyz_depth_rtol: float | None = None,
     meters_per_unit: float | None = None,
     length_unit: str | None = None,
+    time_ns: int | None = None,
+    time_source: str | None = None,
+    clock_domain: str | None = None,
+    time_convention: str | None = None,
+    manifest_clock_domain: str | None = None,
+    manifest_time_convention: str | None = None,
     relpath: str | None = None,
     provenance: str | None = None,
     extra: Mapping[str, Any] | None = None,
@@ -2393,6 +2579,8 @@ def write_unified_point_map(
     )
     if not isinstance(resolved_unit, str) or not resolved_unit:
         raise ValueError(f"invalid length_unit {resolved_unit!r}")
+    req_m_domain = _validate_optional_time_str(manifest_clock_domain, "manifest_clock_domain")
+    req_m_conv = _validate_optional_time_str(manifest_time_convention, "manifest_time_convention")
 
     (
         norm_fields,
@@ -2449,6 +2637,10 @@ def write_unified_point_map(
         meters_per_unit=mpu,
         has_valid_mask=mask_arr is not None,
         has_confidence=conf_arr is not None,
+        time_ns=time_ns,
+        time_source=time_source,
+        clock_domain=clock_domain,
+        time_convention=time_convention,
         provenance=provenance,
         source_format="unified_v2",
         extra=dict(extra) if extra else {},
@@ -2461,6 +2653,8 @@ def write_unified_point_map(
 
     existing_map: dict[int, PointMapMeta] = {}
     top_mpu = mpu
+    top_clock_domain = req_m_domain
+    top_time_conv = req_m_conv
     if pm_json.exists():
         raw_existing = _load_json_strict(pm_json.read_text(encoding="utf-8"), pm_json)
         if _is_legacy_v0_point_maps_raw(raw_existing):
@@ -2474,11 +2668,40 @@ def write_unified_point_map(
                 f"length_unit {resolved_unit!r} conflicts with existing {POINT_MAPS_JSON} "
                 f"unit {existing_manifest.length_unit!r}"
             )
+        if (
+            req_m_domain is not None
+            and existing_manifest.clock_domain is not None
+            and req_m_domain != existing_manifest.clock_domain
+        ):
+            raise ValueError(
+                f"manifest_clock_domain {req_m_domain!r} conflicts with existing "
+                f"{POINT_MAPS_JSON} clock_domain {existing_manifest.clock_domain!r}; "
+                "never merge distinct clock domains"
+            )
+        if (
+            req_m_conv is not None
+            and existing_manifest.time_convention is not None
+            and req_m_conv != existing_manifest.time_convention
+        ):
+            raise ValueError(
+                f"manifest_time_convention {req_m_conv!r} conflicts with existing "
+                f"{POINT_MAPS_JSON} time_convention {existing_manifest.time_convention!r}"
+            )
         existing_map = dict(existing_manifest.point_maps)
         top_mpu = (
             existing_manifest.meters_per_unit
             if existing_manifest.meters_per_unit is not None
             else mpu
+        )
+        top_clock_domain = (
+            existing_manifest.clock_domain
+            if existing_manifest.clock_domain is not None
+            else req_m_domain
+        )
+        top_time_conv = (
+            existing_manifest.time_convention
+            if existing_manifest.time_convention is not None
+            else req_m_conv
         )
 
     if ray_grid_id is not None and check_ray_grid:
@@ -2496,15 +2719,20 @@ def write_unified_point_map(
 
     was_indexed = iid in existing_map
     existing_map[iid] = meta
-    manifest_payload = {
+    manifest_payload: dict[str, Any] = {
         "extension": POINT_MAP_EXT_NAME,
         "version": POINT_MAP_MANIFEST_VERSION,
         "coordinate_frame": COORDINATE_FRAME,
         "axes": COORDINATE_AXES,
         "length_unit": resolved_unit,
         "meters_per_unit": top_mpu,
+        "time_unit": POINT_MAP_TIME_UNIT,
         "point_maps": {str(k): existing_map[k].to_dict() for k in sorted(existing_map)},
     }
+    if top_clock_domain is not None:
+        manifest_payload["clock_domain"] = top_clock_domain
+    if top_time_conv is not None:
+        manifest_payload["time_convention"] = top_time_conv
     manifest_bytes = (json.dumps(manifest_payload, indent=2, allow_nan=False) + "\n").encode(
         "utf-8"
     )
@@ -3390,12 +3618,230 @@ def lift_point_map_pixels_world_xyz(
 
 
 # --------------------------------------------------------------------------- #
+# Per-point_map time resolution & clock-domain-safe rebasing (zero-dep)
+# --------------------------------------------------------------------------- #
+def resolve_point_map_time(
+    meta: PointMapMeta,
+    *,
+    manifest: PointMapsManifest | None = None,
+    sidecars: sidecar.Sidecars | None = None,
+    model_dir: str | Path | None = None,
+    camera_id: int | None = None,
+) -> ResolvedPointMapTime:
+    """Resolve one point_map's effective time center (explicit > inherited image > missing/none).
+
+    Rules (reusing COLMAP4D Part I.B/I.C):
+    - ``time_source == "explicit"`` ALWAYS takes precedence over ``times[image_id]``.
+      Its ``clock_domain`` / ``time_convention`` come from ``meta`` (or ``manifest`` default)
+      and NEVER silently copy ``time_meta.json`` when undeclared.
+    - ``time_source == "inherit_image"`` inherits ``times[image_id]`` + ``time_meta.json`` when
+      present; otherwise resolves to ``time_ns=None, source="missing"`` (NEVER ``0``).
+    - ``time_source == "none"`` explicitly resolves to ``time_ns=None, source="none"`` even
+      when ``times[image_id]`` exists.
+    """
+    sc = sidecars
+    if sc is None and model_dir is not None:
+        sc = sidecar.load_sidecars(model_dir)
+    resolved_cam_id = meta.camera_id if meta.camera_id is not None else camera_id
+
+    img_t_ns = sc.times.get(meta.image_id) if sc is not None else None
+    tmeta = sc.time_meta if (sc is not None and isinstance(sc.time_meta, dict)) else None
+    img_domain = (
+        tmeta.get("clock_domain")
+        if (tmeta is not None and isinstance(tmeta.get("clock_domain"), str))
+        else None
+    )
+    img_conv = (
+        tmeta.get("time_convention")
+        if (tmeta is not None and isinstance(tmeta.get("time_convention"), str))
+        else None
+    )
+
+    if meta.time_source == "explicit":
+        assert meta.time_ns is not None
+        eff_domain = (
+            meta.clock_domain
+            if meta.clock_domain is not None
+            else (manifest.clock_domain if manifest is not None else None)
+        )
+        eff_conv = (
+            meta.time_convention
+            if meta.time_convention is not None
+            else (manifest.time_convention if manifest is not None else None)
+        )
+        domain_matches: bool | None = None
+        if eff_domain is not None and img_domain is not None:
+            domain_matches = eff_domain == img_domain
+        differs = bool(
+            img_t_ns is not None and (meta.time_ns != img_t_ns or domain_matches is False)
+        )
+        return ResolvedPointMapTime(
+            image_id=meta.image_id,
+            camera_id=resolved_cam_id,
+            time_ns=meta.time_ns,
+            source="explicit",
+            clock_domain=eff_domain,
+            time_convention=eff_conv,
+            time_unit=POINT_MAP_TIME_UNIT,
+            image_time_ns=img_t_ns,
+            image_clock_domain=img_domain,
+            image_time_convention=img_conv,
+            domain_matches_image=domain_matches,
+            differs_from_image_time=differs,
+        )
+
+    if meta.time_source == "none":
+        return ResolvedPointMapTime(
+            image_id=meta.image_id,
+            camera_id=resolved_cam_id,
+            time_ns=None,
+            source="none",
+            clock_domain=None,
+            time_convention=None,
+            time_unit=POINT_MAP_TIME_UNIT,
+            image_time_ns=img_t_ns,
+            image_clock_domain=img_domain,
+            image_time_convention=img_conv,
+            domain_matches_image=None,
+            differs_from_image_time=False,
+        )
+
+    # time_source == "inherit_image"
+    if img_t_ns is not None:
+        return ResolvedPointMapTime(
+            image_id=meta.image_id,
+            camera_id=resolved_cam_id,
+            time_ns=img_t_ns,
+            source="inherited_image",
+            clock_domain=img_domain,
+            time_convention=img_conv,
+            time_unit=POINT_MAP_TIME_UNIT,
+            image_time_ns=img_t_ns,
+            image_clock_domain=img_domain,
+            image_time_convention=img_conv,
+            domain_matches_image=True if img_domain is not None else None,
+            differs_from_image_time=False,
+        )
+
+    return ResolvedPointMapTime(
+        image_id=meta.image_id,
+        camera_id=resolved_cam_id,
+        time_ns=None,
+        source="missing",
+        clock_domain=None,
+        time_convention=None,
+        time_unit=POINT_MAP_TIME_UNIT,
+        image_time_ns=None,
+        image_clock_domain=img_domain,
+        image_time_convention=img_conv,
+        domain_matches_image=None,
+        differs_from_image_time=False,
+    )
+
+
+def resolve_point_maps_times(
+    model_dir: str | Path,
+    *,
+    base_model: BaseModel | None = None,
+    sidecars: sidecar.Sidecars | None = None,
+    include_legacy: bool = True,
+) -> dict[int, ResolvedPointMapTime]:
+    """Resolve effective timestamps for all point_maps in ``model_dir`` (zero-dep).
+
+    When ``base_model`` is provided, dangling ``IMAGE_ID`` entries absent from
+    ``base_model.images`` are dropped (matching COLMAP4D Part I.B / I.D).
+    """
+    model_path = _validate_model_dir(model_dir)
+    manifest = load_point_maps_manifest(model_path, include_legacy=include_legacy)
+    sc = sidecars if sidecars is not None else sidecar.load_sidecars(model_path)
+    out: dict[int, ResolvedPointMapTime] = {}
+    for iid, meta in manifest.point_maps.items():
+        if base_model is not None and iid not in base_model.images:
+            continue
+        cam_id = base_model.images[iid].camera_id if base_model is not None else None
+        out[iid] = resolve_point_map_time(meta, manifest=manifest, sidecars=sc, camera_id=cam_id)
+    return out
+
+
+def group_point_map_times_by_clock_domain(
+    resolved_times: Mapping[int, ResolvedPointMapTime],
+) -> dict[str | None, dict[int, ResolvedPointMapTime]]:
+    """Partition timed point_maps strictly by ``clock_domain`` (never merges distinct domains)."""
+    grouped: dict[str | None, dict[int, ResolvedPointMapTime]] = {}
+    for iid, rt in resolved_times.items():
+        if rt.time_ns is None:
+            continue
+        grouped.setdefault(rt.clock_domain, {})[iid] = rt
+    return grouped
+
+
+def point_maps_t0_ns(
+    resolved_times: Mapping[int, ResolvedPointMapTime],
+    *,
+    clock_domain: str | None = None,
+    require_single_clock_domain: bool = True,
+) -> int | None:
+    """Derive minimum int64 ns origin ``t0_ns`` without ever merging distinct clock domains.
+
+    - Returns ``None`` when no timed point_maps exist (NEVER ``0``).
+    - When ``clock_domain`` is given, considers ONLY entries matching that exact ``clock_domain``.
+    - When ``clock_domain`` is ``None`` and timed entries span multiple distinct ``clock_domain``
+      values (including mixing a declared domain with undeclared ``None``), raises ``ValueError``
+      if ``require_single_clock_domain=True`` (default).
+    """
+    if clock_domain is not None:
+        vals = [
+            rt.time_ns
+            for rt in resolved_times.values()
+            if rt.time_ns is not None and rt.clock_domain == clock_domain
+        ]
+        return min(vals) if vals else None
+
+    timed = [rt for rt in resolved_times.values() if rt.time_ns is not None]
+    if not timed:
+        return None
+    domains = {rt.clock_domain for rt in timed}
+    if require_single_clock_domain and len(domains) > 1:
+        domain_labels = sorted("<undeclared>" if d is None else repr(d) for d in domains)
+        raise ValueError(
+            "cannot derive a single t0_ns across distinct clock domains "
+            f"{domain_labels}; partition with group_point_map_times_by_clock_domain() "
+            "or pass an explicit clock_domain"
+        )
+    return min(rt.time_ns for rt in timed if rt.time_ns is not None)
+
+
+def rebase_point_map_time_seconds_f32(
+    resolved: ResolvedPointMapTime,
+    t0_ns: int,
+    *,
+    expected_clock_domain: str | None = None,
+) -> float | None:
+    """Rebase one resolved point_map time to float seconds ``(t_ns - t0_ns) / 1e9``.
+
+    Returns ``None`` when ``resolved.time_ns is None`` (never ``0.0``). If
+    ``expected_clock_domain`` is provided and does not match ``resolved.clock_domain``, raises
+    ``ValueError`` to prevent cross-domain subtraction.
+    """
+    t0 = _validate_int64_ns(t0_ns, "t0_ns")
+    if resolved.time_ns is None:
+        return None
+    if expected_clock_domain is not None and resolved.clock_domain != expected_clock_domain:
+        raise ValueError(
+            f"point_map image {resolved.image_id} clock_domain {resolved.clock_domain!r} != "
+            f"expected_clock_domain {expected_clock_domain!r}; refusing cross-domain rebase"
+        )
+    return sidecar.rebase_to_seconds_f32(resolved.time_ns, t0)
+
+
+# --------------------------------------------------------------------------- #
 # Validation suite (zero-dep by default; check_arrays=True uses optional NumPy)
 # --------------------------------------------------------------------------- #
 def validate_point_maps(
     model_dir: str | Path,
     *,
     base_model: BaseModel | None = None,
+    sidecars: sidecar.Sidecars | None = None,
     check_arrays: bool = False,
     include_legacy: bool = False,
     xyz_depth_atol: float | None = None,
@@ -3437,6 +3883,14 @@ def validate_point_maps(
 
     for _iid, reason in manifest.skipped_legacy_image_ids.items():
         problems.append(Problem(WARNING, "point_map.legacy_skipped", reason))
+
+    sc = sidecars
+    if sc is None:
+        try:
+            sc = sidecar.load_sidecars(model_path)
+        except Exception:
+            sc = sidecar.Sidecars()
+    effective_timed_domains: set[str | None] = set()
 
     for iid, meta in manifest.point_maps.items():
         try:
@@ -3548,5 +4002,54 @@ def validate_point_maps(
                             f"({cam.width}x{cam.height}).",
                         )
                     )
+
+        # Time provenance & clock-domain checks (skip dangling images when base_model present).
+        if base_model is None or iid in base_model.images:
+            resolved_t = resolve_point_map_time(meta, manifest=manifest, sidecars=sc)
+            if resolved_t.time_ns is not None:
+                effective_timed_domains.add(resolved_t.clock_domain)
+            if resolved_t.source == "explicit":
+                if resolved_t.clock_domain is None:
+                    problems.append(
+                        Problem(
+                            WARNING,
+                            "point_map.time_clock_domain_absent",
+                            f"point_map image {iid} declares explicit time_ns={resolved_t.time_ns} "
+                            "without a clock_domain (treated as undeclared relative time; "
+                            "cannot be merged across clock domains).",
+                        )
+                    )
+                elif resolved_t.domain_matches_image is False:
+                    problems.append(
+                        Problem(
+                            WARNING,
+                            "point_map.clock_domain_differs_from_model",
+                            f"point_map image {iid} clock_domain {resolved_t.clock_domain!r} "
+                            f"differs from time_meta.json clock_domain "
+                            f"{resolved_t.image_clock_domain!r}; do not merge into one axis.",
+                        )
+                    )
+            elif resolved_t.source == "missing" and sc.times:
+                problems.append(
+                    Problem(
+                        WARNING,
+                        "point_map.inherited_image_time_missing",
+                        f"point_map image {iid} uses time_source='inherit_image' but IMAGE_ID "
+                        f"{iid} has no entry in times sidecar (time resolves to None).",
+                    )
+                )
+
+    if len(effective_timed_domains) > 1:
+        domain_labels = sorted(
+            "<undeclared>" if d is None else repr(d) for d in effective_timed_domains
+        )
+        problems.append(
+            Problem(
+                WARNING,
+                "point_map.mixed_clock_domains",
+                f"point_maps span multiple distinct clock domains {domain_labels}; "
+                "consumers must partition by clock_domain and must not merge them.",
+            )
+        )
 
     return problems
