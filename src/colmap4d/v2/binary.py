@@ -232,6 +232,18 @@ def staged_v2_directory(model_dir: str | Path, *, overwrite: bool = False):
     """
     d = guard_directory_for_v2_write(model_dir, overwrite=overwrite)
     d.parent.mkdir(parents=True, exist_ok=True)
+    cwd_path: Path | None = None
+    try:
+        cwd_path = Path(os.getcwd())
+    except OSError:
+        cwd_path = None
+    if d.exists() and cwd_path is not None:
+        if d in cwd_path.parents:
+            raise ValueError(
+                f"{d}: refusing to replace an ancestor of the current working directory "
+                f"({cwd_path})"
+            )
+    was_cwd = d.exists() and cwd_path is not None and cwd_path == d
     stage_dir = Path(tempfile.mkdtemp(dir=d.parent, prefix=f".{d.name}.v2stage."))
     committed = False
     try:
@@ -254,6 +266,9 @@ def staged_v2_directory(model_dir: str | Path, *, overwrite: bool = False):
                 except OSError:
                     pass
                 raise
+            if was_cwd:
+                # Re-anchor process CWD to the live replacement inode before unlinking backup.
+                os.chdir(d)
             _fsync_dir(d.parent)
             shutil.rmtree(backup_dir, ignore_errors=True)
     finally:
@@ -280,7 +295,7 @@ def _load_json_strict(text: str, path: Path) -> Any:
 
 
 def is_v2_model_dir(model_dir: str | Path) -> bool:
-    """Return ``True`` iff ``model_dir/manifest.json`` declares ``format == 'colmap4d.v2'``."""
+    """Return ``True`` iff ``model_dir/manifest.json`` declares ``colmap4d.v2`` v2."""
     p = Path(model_dir) / MANIFEST_JSON
     if not p.is_file() or p.is_symlink():
         return False
@@ -288,14 +303,24 @@ def is_v2_model_dir(model_dir: str | Path) -> bool:
         raw = _load_json_strict(p.read_text(encoding="utf-8"), p)
     except Exception:
         return False
-    return isinstance(raw, dict) and raw.get("format") == FORMAT_NAME
+    return (
+        isinstance(raw, dict)
+        and raw.get("format") == FORMAT_NAME
+        and type(raw.get("format_version")) is int
+        and raw.get("format_version") == FORMAT_VERSION
+    )
 
 
 def guard_directory_for_v2_write(model_dir: str | Path, *, overwrite: bool = False) -> Path:
-    """Ensure writing a v2 model will NEVER overwrite a legacy COLMAP/v1 or unknown directory."""
-    d = Path(model_dir)
+    """Ensure writing a v2 model will NEVER overwrite a legacy COLMAP/v1, unknown, or future dir."""
+    raw_d = Path(model_dir)
+    if raw_d.is_symlink():
+        raise ValueError(f"{raw_d}: symlink target directory is not allowed")
+    d = Path(os.path.abspath(os.fspath(raw_d)))
     if d.is_symlink():
         raise ValueError(f"{d}: symlink target directory is not allowed")
+    if d == d.parent:
+        raise ValueError(f"{d}: refusing to write colmap4d.v2 model directly to filesystem root")
     if d.exists() and not d.is_dir():
         raise ValueError(f"{d}: target path is not a directory")
     if not d.exists():
@@ -305,7 +330,8 @@ def guard_directory_for_v2_write(model_dir: str | Path, *, overwrite: bool = Fal
     if manifest_path.exists() or manifest_path.is_symlink():
         if not is_v2_model_dir(d):
             raise LegacyDirectoryOverwriteError(
-                f"{d}: existing manifest.json is not colmap4d.v2; refusing to overwrite"
+                f"{d}: existing manifest.json is not colmap4d.v2 format_version={FORMAT_VERSION}; "
+                "refusing to overwrite"
             )
         if not overwrite:
             raise FileExistsError(

@@ -18,10 +18,12 @@ from colmap4d.point_map import (
     write_point_maps_manifest,
 )
 from colmap4d.ray_depth import (
+    DEPTH_MAPS_JSON,
     RAY_GRIDS_JSON,
     PixelDomain,
     _resolve_safe_path,
     load_ray_grids_manifest,
+    read_depth_map,
     rewrite_ray_grid_file_identity,
     write_ray_grids_manifest,
 )
@@ -272,10 +274,38 @@ def import_v1_dir_to_v2(
     )
 
     with staged_v2_directory(dst, overwrite=overwrite) as stage_dir:
-        # 1. Optional ray_grids
+        # Pre-load optional point_maps / legacy depth_maps metadata so multi-ray-grid images
+        # prioritize the ray_grid_id actually referenced by their point_map.
+        pm_manifest = None
+        has_pm_source = (src / POINT_MAPS_JSON).is_file() or (src / DEPTH_MAPS_JSON).is_file()
+        if import_point_maps and has_pm_source:
+            pm_manifest = load_point_maps_manifest(src, include_legacy=True)
+            if pm_manifest.skipped_legacy_image_ids:
+                sample = next(iter(pm_manifest.skipped_legacy_image_ids.items()))
+                raise ValueError(
+                    f"{src}: cannot import legacy depth_maps into colmap4d.v2 unified point_map: "
+                    f"image {sample[0]} ({sample[1]}). Convert ray_distance to z_depth first "
+                    "or pass import_point_maps=False."
+                )
+
+        pm_rg_by_img: dict[int, str] = {}
+        if pm_manifest is not None:
+            for iid, pm_meta in pm_manifest.point_maps.items():
+                if iid in m.images and pm_meta.ray_grid_id is not None:
+                    pm_rg_by_img[iid] = pm_meta.ray_grid_id
+
+        # 1. Optional ray_grids (drop dangling camera/image bindings symmetrically with point_maps)
+        kept_rgs = {}
         if import_ray_grids and (src / RAY_GRIDS_JSON).is_file():
             rgs = load_ray_grids_manifest(src)
+            img_scoped_rgs_by_img: dict[int, list[str]] = {}
             for rg_id, rg_meta in rgs.items():
+                if rg_meta.binding.camera_id not in m.cameras:
+                    continue
+                if rg_meta.binding.scope == "image":
+                    if rg_meta.binding.image_id is None or rg_meta.binding.image_id not in m.images:
+                        continue
+                    img_scoped_rgs_by_img.setdefault(rg_meta.binding.image_id, []).append(rg_id)
                 src_rg = _resolve_safe_path(src, rg_meta.path)
                 if not src_rg.is_file():
                     raise FileNotFoundError(
@@ -285,17 +315,25 @@ def import_v1_dir_to_v2(
                 rewrite_ray_grid_file_identity(
                     src_rg, dst_rg, ray_grid_id=rg_id, binding=rg_meta.binding
                 )
-                if (
-                    rg_meta.binding.scope == "image"
-                    and rg_meta.binding.image_id is not None
-                    and rg_meta.binding.image_id in m.images
-                ):
-                    m.images[rg_meta.binding.image_id].ray_grid_id = rg_id
-            write_ray_grids_manifest(stage_dir, rgs, length_unit=m.manifest.length_unit)
+                kept_rgs[rg_id] = rg_meta
 
-        # 2. Optional point_maps (supports both unified v2 .c4pm and legacy v0 .npy!)
-        if import_point_maps and (src / POINT_MAPS_JSON).is_file():
-            pm_manifest = load_point_maps_manifest(src, include_legacy=True)
+            # Assign ImageV2.ray_grid_id deterministically:
+            # 1) Prioritize the ray_grid_id explicitly referenced by the image's point_map.
+            # 2) Otherwise, assign only when the image has a unique image-scoped ray_grid.
+            for iid, img in m.images.items():
+                pm_rg = pm_rg_by_img.get(iid)
+                if pm_rg is not None:
+                    img.ray_grid_id = pm_rg
+                else:
+                    cands = img_scoped_rgs_by_img.get(iid, [])
+                    if len(cands) == 1:
+                        img.ray_grid_id = cands[0]
+
+            if kept_rgs:
+                write_ray_grids_manifest(stage_dir, kept_rgs, length_unit=m.manifest.length_unit)
+
+        # 2. Optional point_maps (unified v2 .c4pm, legacy v0 .npy, and legacy v1 z_depth .c4dep)
+        if pm_manifest is not None:
             out_pms: dict[int, PointMapMeta] = {}
             for iid, pm_meta in sorted(pm_manifest.point_maps.items()):
                 if iid not in m.images:
@@ -385,6 +423,41 @@ def import_v1_dir_to_v2(
                         has_confidence=False,
                         time_source="inherit_image",
                         provenance="imported_from_legacy_v0_npy",
+                        source_format="unified_v2",
+                        extra=dict(pm_meta.extra),
+                    )
+                elif pm_meta.source_format == "legacy_v1_depth_map":
+                    dep = read_depth_map(src, iid, validate_values=True)
+                    write_point_map_file(
+                        dst_c4pm,
+                        image_id=iid,
+                        camera_id=dep.meta.camera_id,
+                        ray_grid_id=dep.meta.ray_grid_id,
+                        fields=("D",),
+                        depth=dep.values,
+                        valid_mask=dep.valid_mask,
+                        confidence=dep.confidence,
+                        dtype=dep.meta.dtype,
+                        depth_kind="z_depth",
+                    )
+                    out_pms[iid] = PointMapMeta(
+                        image_id=iid,
+                        camera_id=dep.meta.camera_id,
+                        path=new_rel,
+                        fields=("D",),
+                        pixel_domain=dep.meta.pixel_domain,
+                        dtype=dep.meta.dtype,
+                        depth_kind="z_depth",
+                        ray_grid_id=dep.meta.ray_grid_id,
+                        meters_per_unit=(
+                            pm_meta.meters_per_unit
+                            if pm_meta.meters_per_unit is not None
+                            else m.manifest.meters_per_unit
+                        ),
+                        has_valid_mask=dep.valid_mask is not None,
+                        has_confidence=dep.confidence is not None,
+                        time_source="inherit_image",
+                        provenance="imported_from_legacy_v1_depth_map",
                         source_format="unified_v2",
                         extra=dict(pm_meta.extra),
                     )

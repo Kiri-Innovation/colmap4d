@@ -3733,28 +3733,30 @@ def lift_point_map_pixels_world_xyz(
 # Per-point_map time resolution & clock-domain-safe rebasing (zero-dep)
 # --------------------------------------------------------------------------- #
 def _load_model_time_sidecars(model_dir: str | Path) -> sidecar.Sidecars:
-    """Load model image timestamps & clock metadata from either colmap4d.v2 or v1 sidecars."""
-    d = Path(model_dir)
-    try:
-        from colmap4d.v2.binary import (
-            is_v2_model_dir,
-            read_manifest,
-            read_table_file,
-            resolve_table_path,
-        )
+    """Load model image timestamps & clock metadata from either colmap4d.v2 or v1 sidecars.
 
-        if is_v2_model_dir(d):
-            manifest = read_manifest(d)
-            _, images = read_table_file(resolve_table_path(d, manifest, "images"), "images")
-            times = {iid: img.time_ns for iid, img in images.items() if img.time_ns is not None}
-            tmeta: dict[str, Any] = {"time_unit": manifest.time_unit}
-            if manifest.clock_domain is not None:
-                tmeta["clock_domain"] = manifest.clock_domain
-            if manifest.time_convention is not None:
-                tmeta["time_convention"] = manifest.time_convention
-            return sidecar.Sidecars(times=times, points_t={}, time_meta=tmeta)
-    except Exception:
-        pass
+    If ``model_dir`` is a ``colmap4d.v2`` directory (``manifest.json`` declares
+    ``format == "colmap4d.v2"``), errors reading ``manifest.json`` or ``images.bin`` are
+    propagated loudly rather than swallowed as missing timestamps.
+    """
+    d = Path(model_dir)
+    from colmap4d.v2.binary import (
+        is_v2_model_dir,
+        read_manifest,
+        read_table_file,
+        resolve_table_path,
+    )
+
+    if is_v2_model_dir(d):
+        manifest = read_manifest(d)
+        _, images = read_table_file(resolve_table_path(d, manifest, "images"), "images")
+        times = {iid: img.time_ns for iid, img in images.items() if img.time_ns is not None}
+        tmeta: dict[str, Any] = {"time_unit": manifest.time_unit}
+        if manifest.clock_domain is not None:
+            tmeta["clock_domain"] = manifest.clock_domain
+        if manifest.time_convention is not None:
+            tmeta["time_convention"] = manifest.time_convention
+        return sidecar.Sidecars(times=times, points_t={}, time_meta=tmeta)
     return sidecar.load_sidecars(d)
 
 
@@ -4025,10 +4027,25 @@ def validate_point_maps(
 
     sc = sidecars
     if sc is None:
-        try:
-            sc = _load_model_time_sidecars(model_path)
-        except Exception:
-            sc = sidecar.Sidecars()
+        from colmap4d.v2.binary import is_v2_model_dir
+
+        if is_v2_model_dir(model_path):
+            try:
+                sc = _load_model_time_sidecars(model_path)
+            except Exception as exc:
+                problems.append(
+                    Problem(
+                        ERROR,
+                        "point_map.v2_time_source_invalid",
+                        f"failed to load colmap4d.v2 image timestamps from {model_path}: {exc}",
+                    )
+                )
+                sc = sidecar.Sidecars()
+        else:
+            try:
+                sc = sidecar.load_sidecars(model_path)
+            except Exception:
+                sc = sidecar.Sidecars()
     effective_timed_domains: set[str | None] = set()
 
     for iid, meta in manifest.point_maps.items():

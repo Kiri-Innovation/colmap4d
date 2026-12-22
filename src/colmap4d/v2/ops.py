@@ -79,7 +79,10 @@ def _clone_manifest(m: ManifestV2) -> ManifestV2:
     )
 
 
-def _collect_model_ray_grid_ids(model: ModelV2) -> set[str]:
+def _collect_model_ray_grid_ids(
+    model: ModelV2,
+    extra_ray_grid_ids: Iterable[str] | None = None,
+) -> set[str]:
     out: set[str] = set()
     for cam in model.cameras.values():
         if cam.ray_grid_id is not None:
@@ -87,6 +90,36 @@ def _collect_model_ray_grid_ids(model: ModelV2) -> set[str]:
     for img in model.images.values():
         if img.ray_grid_id is not None:
             out.add(img.ray_grid_id)
+    if extra_ray_grid_ids is not None:
+        for rg_id in extra_ray_grid_ids:
+            _validate_ray_grid_id(rg_id)
+            out.add(rg_id)
+    return out
+
+
+def _collect_dir_ray_grid_ids(
+    src_dir: Path,
+    model: ModelV2,
+    *,
+    copy_ray_grids: bool,
+) -> set[str]:
+    """Collect all ray_grid IDs in ``model`` plus surviving on-disk ``ray_grids.json`` entries."""
+    out = _collect_model_ray_grid_ids(model)
+    if not copy_ray_grids:
+        return out
+    if (src_dir / RAY_GRIDS_JSON).is_file():
+        src_rgs = load_ray_grids_manifest(src_dir)
+        for rg_id, rg_meta in src_rgs.items():
+            if rg_meta.binding.camera_id not in model.cameras:
+                continue
+            if rg_meta.binding.scope == "image" and rg_meta.binding.image_id not in model.images:
+                continue
+            out.add(rg_id)
+    if (src_dir / POINT_MAPS_JSON).is_file():
+        pm_manifest = load_point_maps_manifest(src_dir, include_legacy=False)
+        for iid, pm_meta in pm_manifest.point_maps.items():
+            if iid in model.images and pm_meta.ray_grid_id is not None:
+                out.add(pm_meta.ray_grid_id)
     return out
 
 
@@ -184,6 +217,7 @@ def renumber_v2_model(
     ray_grid_prefix: str = "",
     compact: bool = False,
     registry: FieldRegistry | None = None,
+    _extra_ray_grid_ids: Iterable[str] | None = None,
 ) -> tuple[ModelV2, IdRemap]:
     """Return a new ``ModelV2`` with all IDs & cross-references remapped consistently.
 
@@ -223,7 +257,7 @@ def renumber_v2_model(
         check_fn=check_uint64,
     )
     rg_map = _build_ray_grid_map(
-        _collect_model_ray_grid_ids(model),
+        _collect_model_ray_grid_ids(model, extra_ray_grid_ids=_extra_ray_grid_ids),
         explicit_map=ray_grid_id_map,
         prefix=ray_grid_prefix,
     )
@@ -505,6 +539,7 @@ def merge_v2_models(
     track_merges: Sequence[tuple[int, int]] | None = None,
     check_clock_domain: bool = True,
     registry: FieldRegistry | None = None,
+    _extra_ray_grid_ids_per_model: Sequence[set[str]] | None = None,
 ) -> tuple[ModelV2, list[IdRemap]]:
     """Structurally merge multiple ``ModelV2`` segments while maintaining strict reciprocity.
 
@@ -585,13 +620,42 @@ def merge_v2_models(
                     f"refusing to merge models with conflicting meters_per_unit: {non_none_mpus}"
                 )
 
-    domains = {m.manifest.clock_domain for m in models if m.manifest.clock_domain is not None}
-    convs = {m.manifest.time_convention for m in models if m.manifest.time_convention is not None}
+    all_domains = {m.manifest.clock_domain for m in models}
+    declared_domains = {d for d in all_domains if d is not None}
+    all_convs = {m.manifest.time_convention for m in models}
+    declared_convs = {c for c in all_convs if c is not None}
+    timed_models_all = [m for m in models if m.t0_ns() is not None]
+    all_mpus = [m.manifest.meters_per_unit for m in models]
+    non_none_mpus_all = [v for v in all_mpus if v is not None]
+
     base_manifest = _clone_manifest(models[0].manifest)
-    if base_manifest.clock_domain is None and len(domains) == 1:
-        base_manifest.clock_domain = next(iter(domains))
-    if base_manifest.time_convention is None and len(convs) == 1:
-        base_manifest.time_convention = next(iter(convs))
+    if len(models) > 1:
+        # Never mislabel merged timestamps with models[0]'s clock_domain/convention/scale
+        # when heterogeneous models are force-merged with check_clock_domain=False.
+        has_domain_conflict = len(declared_domains) > 1 or (
+            bool(declared_domains)
+            and any(m.manifest.clock_domain is None for m in timed_models_all)
+        )
+        if has_domain_conflict:
+            base_manifest.clock_domain = None
+        elif base_manifest.clock_domain is None and len(declared_domains) == 1:
+            base_manifest.clock_domain = next(iter(declared_domains))
+
+        has_conv_conflict = len(declared_convs) > 1 or (
+            len(timed_models_all) >= 2
+            and len({m.manifest.time_convention for m in timed_models_all}) > 1
+        )
+        if has_conv_conflict:
+            base_manifest.time_convention = None
+        elif base_manifest.time_convention is None and len(declared_convs) == 1:
+            base_manifest.time_convention = next(iter(declared_convs))
+
+        if non_none_mpus_all:
+            ref_m = non_none_mpus_all[0]
+            if len(non_none_mpus_all) != len(all_mpus) or any(
+                not math.isclose(v, ref_m, rel_tol=1e-9, abs_tol=0.0) for v in non_none_mpus_all
+            ):
+                base_manifest.meters_per_unit = None
 
     merged = ModelV2(manifest=base_manifest)
     remaps: list[IdRemap] = []
@@ -601,7 +665,12 @@ def merge_v2_models(
     for idx, seg in enumerate(models):
         cam_off = img_off = p3d_off = trk_off = 0
         rg_explicit: dict[str, str] | None = None
-        seg_rg_ids = _collect_model_ray_grid_ids(seg)
+        extra_rg = (
+            _extra_ray_grid_ids_per_model[idx]
+            if _extra_ray_grid_ids_per_model is not None
+            else None
+        )
+        seg_rg_ids = _collect_model_ray_grid_ids(seg, extra_ray_grid_ids=extra_rg)
         seg_pm_ids = {
             img.point_map_id for img in seg.images.values() if img.point_map_id is not None
         }
@@ -650,6 +719,7 @@ def merge_v2_models(
             ray_grid_id_map=rg_explicit,
             compact=False,
             registry=registry,
+            _extra_ray_grid_ids=extra_rg,
         )
         # Ensure shifted point_map_ids don't collide with previously merged point_map_ids
         pm_fix: dict[int, int] = dict(remap.point_maps)
@@ -674,7 +744,7 @@ def merge_v2_models(
             )
 
         remaps.append(remap)
-        used_rg_ids.update(_collect_model_ray_grid_ids(shifted))
+        used_rg_ids.update(remap.ray_grids.values())
         used_pm_ids.update(
             img.point_map_id for img in shifted.images.values() if img.point_map_id is not None
         )
@@ -728,8 +798,9 @@ def _write_staged_model_with_sidecars(
     copy_point_maps: bool,
     copy_ray_grids: bool,
     copy_dynamic_masks: bool,
+    strict_dynamic_masks: bool = False,
     registry: FieldRegistry,
-) -> None:
+) -> list[IdRemap]:
     """Synchronize optional ``ray_grids``, ``point_maps``, and ``dynamic_mask_path`` into stage."""
     from colmap4d.v2.validate import validate_v2_dir
     from colmap4d.validate import exit_code
@@ -915,30 +986,63 @@ def _write_staged_model_with_sidecars(
         for img in out_model.images.values():
             img.point_map_id = None
 
-    # 3. Optional dynamic_mask_path files on disk (namespace on cross-segment path collisions)
+    # 3. Optional dynamic_mask_path files on disk:
+    #    - Pre-reserve ALL logical declared paths across segments so a missing file in segment A
+    #      can NEVER be shadowed/cross-linked by a real file written by segment B.
+    #    - Loop-allocate unique prefixed paths on collision so nested paths (e.g. seg1/masks/a.bin
+    #      already owned by seg0) are NEVER silently overwritten.
     if copy_dynamic_masks:
-        used_mask_paths: set[str] = set()
-        for seg_idx, (src_dir, src_m, remap) in enumerate(sources):
+        all_reserved_masks: set[str] = set()
+        for _src_dir, src_m, remap in sources:
             for old_iid, old_img in src_m.images.items():
-                if old_iid not in remap.images:
+                new_iid = remap.images.get(old_iid)
+                if new_iid is None or new_iid not in out_model.images:
                     continue
-                new_iid = remap.images[old_iid]
-                if new_iid not in out_model.images:
+                rel_mask = old_img.extensions.get("dynamic_mask_path")
+                if rel_mask:
+                    all_reserved_masks.add(rel_mask)
+
+        owner_of_path: dict[str, int] = {}
+        copied_paths: set[str] = set()
+        for seg_idx, (src_dir, src_m, remap) in enumerate(sources):
+            seg_rename_map: dict[str, str] = {}
+            for old_iid in sorted(src_m.images):
+                old_img = src_m.images[old_iid]
+                new_iid = remap.images.get(old_iid)
+                if new_iid is None or new_iid not in out_model.images:
                     continue
                 rel_mask = old_img.extensions.get("dynamic_mask_path")
                 if not rel_mask:
                     continue
+                if rel_mask not in seg_rename_map:
+                    if rel_mask not in owner_of_path:
+                        dst_rel = rel_mask
+                    else:
+                        cand = f"seg{seg_idx}/{rel_mask}"
+                        suffix_n = 1
+                        while cand in all_reserved_masks or cand in owner_of_path:
+                            cand = f"seg{seg_idx}_{suffix_n}/{rel_mask}"
+                            suffix_n += 1
+                        dst_rel = cand
+                    seg_rename_map[rel_mask] = dst_rel
+                    owner_of_path[dst_rel] = seg_idx
+                    all_reserved_masks.add(dst_rel)
+                dst_rel = seg_rename_map[rel_mask]
+                out_model.images[new_iid].extensions["dynamic_mask_path"] = dst_rel
+
                 src_mask = _resolve_safe_path(src_dir, rel_mask)
                 if not src_mask.is_file():
+                    if strict_dynamic_masks:
+                        raise FileNotFoundError(
+                            f"{src_dir}: referenced dynamic_mask_path {rel_mask!r} "
+                            f"(image {old_iid}) is missing on disk"
+                        )
                     continue
-                dst_rel = rel_mask
-                if dst_rel in used_mask_paths:
-                    dst_rel = f"seg{seg_idx}/{rel_mask}"
-                    out_model.images[new_iid].extensions["dynamic_mask_path"] = dst_rel
-                used_mask_paths.add(dst_rel)
-                dst_mask = _resolve_safe_path(stage_dir, dst_rel, for_write=True)
-                dst_mask.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_mask, dst_mask)
+                if dst_rel not in copied_paths:
+                    dst_mask = _resolve_safe_path(stage_dir, dst_rel, for_write=True)
+                    dst_mask.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_mask, dst_mask)
+                    copied_paths.add(dst_rel)
 
     # 4. Write all 4 core tables + manifest into stage_dir and validate before commit
     table_data = {
@@ -956,6 +1060,18 @@ def _write_staged_model_with_sidecars(
     if exit_code(problems) != 0:
         errs = [str(p) for p in problems if p.severity == "ERROR"]
         raise ValueError(f"staged v2 directory failed sidecar/model validation: {errs[:5]}")
+
+    return [
+        IdRemap(
+            cameras=rmp.cameras,
+            images=rmp.images,
+            points3D=rmp.points3D,
+            tracks=rmp.tracks,
+            point_maps=rmp.point_maps,
+            ray_grids=dict(effective_rg_maps[idx]),
+        )
+        for idx, (_sd, _sm, rmp) in enumerate(sources)
+    ]
 
 
 def crop_v2_dir(
@@ -975,6 +1091,7 @@ def crop_v2_dir(
     copy_point_maps: bool = True,
     copy_ray_grids: bool = True,
     copy_dynamic_masks: bool = True,
+    strict_dynamic_masks: bool = False,
     registry: FieldRegistry | None = None,
 ) -> Path:
     """Crop an on-disk ``colmap4d.v2`` directory AND synchronize all sidecar files/headers."""
@@ -997,11 +1114,22 @@ def crop_v2_dir(
         compact_ids=False,
         registry=reg,
     )
+    extra_rg_ids = _collect_dir_ray_grid_ids(src, cropped, copy_ray_grids=copy_ray_grids)
     if compact_ids:
-        out_model, remap = renumber_v2_model(cropped, compact=True, registry=reg)
+        out_model, remap = renumber_v2_model(
+            cropped, compact=True, registry=reg, _extra_ray_grid_ids=extra_rg_ids
+        )
     else:
         out_model = cropped
-        remap = _identity_remap_for_model(cropped)
+        base_id_remap = _identity_remap_for_model(cropped)
+        remap = IdRemap(
+            cameras=base_id_remap.cameras,
+            images=base_id_remap.images,
+            points3D=base_id_remap.points3D,
+            tracks=base_id_remap.tracks,
+            point_maps=base_id_remap.point_maps,
+            ray_grids={rg: rg for rg in extra_rg_ids},
+        )
 
     with staged_v2_directory(dst, overwrite=overwrite) as stage_dir:
         _write_staged_model_with_sidecars(
@@ -1011,6 +1139,7 @@ def crop_v2_dir(
             copy_point_maps=copy_point_maps,
             copy_ray_grids=copy_ray_grids,
             copy_dynamic_masks=copy_dynamic_masks,
+            strict_dynamic_masks=strict_dynamic_masks,
             registry=reg,
         )
     return dst
@@ -1035,6 +1164,7 @@ def renumber_v2_dir(
     copy_point_maps: bool = True,
     copy_ray_grids: bool = True,
     copy_dynamic_masks: bool = True,
+    strict_dynamic_masks: bool = False,
     registry: FieldRegistry | None = None,
 ) -> tuple[Path, IdRemap]:
     """Renumber an on-disk ``colmap4d.v2`` directory AND rewrite `.c4pm`/`.c4ray` headers."""
@@ -1044,6 +1174,7 @@ def renumber_v2_dir(
         raise ValueError("renumber_v2_dir requires dst_dir != src_dir")
     reg = load_field_registry() if registry is None else registry
     src_model = read_v2_model(src, validate=True, registry=reg)
+    extra_rg_ids = _collect_dir_ray_grid_ids(src, src_model, copy_ray_grids=copy_ray_grids)
     out_model, remap = renumber_v2_model(
         src_model,
         camera_id_map=camera_id_map,
@@ -1058,18 +1189,20 @@ def renumber_v2_dir(
         ray_grid_prefix=ray_grid_prefix,
         compact=compact,
         registry=reg,
+        _extra_ray_grid_ids=extra_rg_ids,
     )
     with staged_v2_directory(dst, overwrite=overwrite) as stage_dir:
-        _write_staged_model_with_sidecars(
+        final_remaps = _write_staged_model_with_sidecars(
             stage_dir,
             out_model,
             [(src, src_model, remap)],
             copy_point_maps=copy_point_maps,
             copy_ray_grids=copy_ray_grids,
             copy_dynamic_masks=copy_dynamic_masks,
+            strict_dynamic_masks=strict_dynamic_masks,
             registry=reg,
         )
-    return dst, remap
+    return dst, final_remaps[0]
 
 
 def merge_v2_dirs(
@@ -1083,6 +1216,7 @@ def merge_v2_dirs(
     copy_point_maps: bool = True,
     copy_ray_grids: bool = True,
     copy_dynamic_masks: bool = True,
+    strict_dynamic_masks: bool = False,
     registry: FieldRegistry | None = None,
 ) -> tuple[Path, list[IdRemap]]:
     """Merge multiple on-disk ``colmap4d.v2`` directories AND rewrite all sidecars consistently."""
@@ -1096,21 +1230,27 @@ def merge_v2_dirs(
             raise ValueError(f"merge_v2_dirs requires dst_dir != src_dir ({sp})")
     reg = load_field_registry() if registry is None else registry
     src_models = [read_v2_model(sp, validate=True, registry=reg) for sp in src_paths]
+    extra_rg_per_seg = [
+        _collect_dir_ray_grid_ids(sp, sm, copy_ray_grids=copy_ray_grids)
+        for sp, sm in zip(src_paths, src_models)
+    ]
     merged, remaps = merge_v2_models(
         src_models,
         id_conflict=id_conflict,
         track_merges=track_merges,
         check_clock_domain=check_clock_domain,
         registry=reg,
+        _extra_ray_grid_ids_per_model=extra_rg_per_seg,
     )
     with staged_v2_directory(dst, overwrite=overwrite) as stage_dir:
-        _write_staged_model_with_sidecars(
+        final_remaps = _write_staged_model_with_sidecars(
             stage_dir,
             merged,
             list(zip(src_paths, src_models, remaps)),
             copy_point_maps=copy_point_maps,
             copy_ray_grids=copy_ray_grids,
             copy_dynamic_masks=copy_dynamic_masks,
+            strict_dynamic_masks=strict_dynamic_masks,
             registry=reg,
         )
-    return dst, remaps
+    return dst, final_remaps

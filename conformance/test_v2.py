@@ -61,10 +61,12 @@ MIN_SCENE = GOLDEN / "minimal_scene" / "sparse"
 MIN_SCENE_BIN = GOLDEN / "minimal_scene_bin" / "sparse"
 PLAIN_COLMAP = GOLDEN / "plain_colmap" / "sparse"
 EXAMPLE_SCRIPT = Path(__file__).parent.parent / "scripts" / "colmap4d_v2_example.py"
-REAL_860_V1 = Path(
-    "/cloud/cloud-ssd2/hololab/w/f81c2aa5-fccd-4082-80e4-372c7042f754/"
-    "j/69e05d60-6f3e-4c4b-a837-c96d3a6d4f86/colmap4d/sparse/0"
-)
+# Real-data paths are provided via environment variables (matching test_real_per_frame.py)
+# so CI and other machines skip cleanly without hard-coded local paths.
+_REAL_V1_300F_ENV = os.environ.get("COLMAP4D_REAL_V1_300F_DIR")
+REAL_V1_300F_DIR = Path(_REAL_V1_300F_ENV) if _REAL_V1_300F_ENV else None
+_REAL_V4_RAY_ENV = os.environ.get("COLMAP4D_REAL_V4_RAY_DIR")
+REAL_V4_RAY_DIR = Path(_REAL_V4_RAY_ENV) if _REAL_V4_RAY_ENV else None
 
 
 def _simple_model(
@@ -637,6 +639,7 @@ def _make_multicam_300_segment(
 
 
 def test_multicam_300_images_roundtrip_sidecars_strip_and_cross_segment_ops(tmp_path):
+    """Synthetic multi-camera 300-image (10 cams x 30 frames, 16x12) roundtrip & merge test."""
     np = pytest.importorskip("numpy")
 
     seg1 = _make_multicam_300_segment(frame_start=0)
@@ -1372,12 +1375,22 @@ def test_p1_v1_import_preserves_time_meta_rejects_bad_unit_and_negative_error(tm
 
 
 @pytest.mark.skipif(
-    not REAL_860_V1.is_dir(),
-    reason="Real 300-frame Pi4 v1 artifact (860bd561) not mounted in this environment",
+    REAL_V1_300F_DIR is None or not REAL_V1_300F_DIR.is_dir(),
+    reason=(
+        "set COLMAP4D_REAL_V1_300F_DIR to a real monocular 300-frame Pi4 v1 artifact "
+        "(e.g. 860bd561 sparse/0)"
+    ),
 )
 def test_real_300_frame_v1_860bd561_import_crop_renumber_validate_strip(tmp_path):
-    """End-to-end READ-ONLY verification on the real 300-frame v1 artifact 860bd561."""
+    """End-to-end READ-ONLY test on real monocular 300-frame Pi4 v1 artifact (860bd561).
+
+    Scope note: this real artifact is monocular (300 PINHOLE cameras, 300 images, 300 v0 .npy
+    point_maps) with 0 points2D, 0 points3D, 0 tracks, and 0 ray_grids. It validates real v0
+    PointMap migration, v2 time inheritance, crop, compact renumber, strip, and source
+    immutability — NOT real sparse Point3D/Track reciprocity or multi-camera geometry.
+    """
     np = pytest.importorskip("numpy")
+    assert REAL_V1_300F_DIR is not None
 
     def _dir_sig(root: Path) -> list[tuple[str, int, int]]:
         out = []
@@ -1386,16 +1399,18 @@ def test_real_300_frame_v1_860bd561_import_crop_renumber_validate_strip(tmp_path
             out.append((str(p.relative_to(root)), st.st_size, st.st_mtime_ns))
         return out
 
-    sig_before = _dir_sig(REAL_860_V1)
+    sig_before = _dir_sig(REAL_V1_300F_DIR)
 
     # 1. Import full 300-frame real v1 artifact + 300 legacy v0 .npy point_maps -> v2
     v2_full = tmp_path / "real_860_v2"
-    import_v1_dir_to_v2(REAL_860_V1, v2_full)
+    import_v1_dir_to_v2(REAL_V1_300F_DIR, v2_full)
     assert validate_v2_dir(v2_full, check_optional_sidecars=True) == []
 
     m_full = read_v2_model(v2_full)
     assert len(m_full.cameras) == 300
     assert len(m_full.images) == 300
+    assert len(m_full.points3D) == 0
+    assert len(m_full.tracks) == 0
     assert m_full.manifest.meters_per_unit == 1.0
     assert m_full.manifest.time_convention == "mid_exposure"
     assert m_full.manifest.clock_domain is not None
@@ -1413,7 +1428,7 @@ def test_real_300_frame_v1_860bd561_import_crop_renumber_validate_strip(tmp_path
 
     # Bit-exact XYZ check on first / middle / last frames against read-only v0 .npy source
     for sample_iid in (1, 150, 300):
-        src_arr = point_map.load_point_map(REAL_860_V1, sample_iid, mmap_mode="r")
+        src_arr = point_map.load_point_map(REAL_V1_300F_DIR, sample_iid, mmap_mode="r")
         assert src_arr is not None
         try:
             with point_map.read_point_map(v2_full, sample_iid, allow_legacy=False) as pm:
@@ -1449,7 +1464,7 @@ def test_real_300_frame_v1_860bd561_import_crop_renumber_validate_strip(tmp_path
     assert pm3_head.image_id == 3 and pm3_head.camera_id == 3
     compact_times = point_map.resolve_point_maps_times(v2_compact, include_legacy=False)
     assert compact_times[3].time_ns == pm_times[150].time_ns
-    src_150 = point_map.load_point_map(REAL_860_V1, 150, mmap_mode="r")
+    src_150 = point_map.load_point_map(REAL_V1_300F_DIR, 150, mmap_mode="r")
     assert src_150 is not None
     try:
         with point_map.read_point_map(v2_compact, 3, allow_legacy=False) as pm3:
@@ -1465,5 +1480,463 @@ def test_real_300_frame_v1_860bd561_import_crop_renumber_validate_strip(tmp_path
     assert not (v2_stripped / "point_maps.json").exists()
     assert validate_v2_dir(v2_stripped, check_optional_sidecars=True) == []
 
-    # 5. Prove real historical source artifact 860bd561 is 100% untouched
-    assert _dir_sig(REAL_860_V1) == sig_before
+    # 5. Prove real historical source artifact is 100% untouched
+    assert _dir_sig(REAL_V1_300F_DIR) == sig_before
+
+
+# --------------------------------------------------------------------------- #
+# 10. Re-verification regression suite (R1-R5) & real v4 RayGrid+PointMap check
+# --------------------------------------------------------------------------- #
+def _build_pm_only_ray_grid_dir(
+    out_dir: Path,
+    *,
+    cam_id: int,
+    img_id: int,
+    rg_id: str = "rg_pm_only",
+    depth_val: float = 3.0,
+) -> ModelV2:
+    np = pytest.importorskip("numpy")
+    m = ModelV2(
+        manifest=ManifestV2(
+            clock_domain="utc_ntp",
+            time_convention="mid_exposure",
+            length_unit="meter",
+            meters_per_unit=1.0,
+        )
+    )
+    # Parametric camera with NO CameraV2.ray_grid_id and NO ImageV2.ray_grid_id:
+    # rg_id is referenced ONLY by point_maps.json!
+    m.add_camera(
+        CameraV2(cam_id, 8, 6, "parametric", "PINHOLE", (8.0, 8.0, 4.0, 3.0), ray_grid_id=None)
+    )
+    m.add_image(
+        ImageV2(
+            img_id,
+            cam_id,
+            f"img_{img_id}.png",
+            registered=True,
+            qvec=(1.0, 0.0, 0.0, 0.0),
+            tvec=(0.0, 0.0, 0.0),
+            time_ns=img_id * 1_000_000,
+            point_map_id=img_id,
+            ray_grid_id=None,
+        )
+    )
+    write_v2_model(out_dir, m)
+    pd = ray_depth.PixelDomain.identity(8, 6)
+    ray_depth.write_ray_grid(
+        out_dir,
+        ray_grid_id=rg_id,
+        binding=ray_depth.RayGridBinding(scope="image", camera_id=cam_id, image_id=img_id),
+        pixel_domain=pd,
+        rays=np.zeros((6, 8, 2), dtype=np.float32),
+        ray_encoding="z_normalized",
+        length_unit="meter",
+    )
+    point_map.write_unified_point_map(
+        out_dir,
+        image_id=img_id,
+        camera_id=cam_id,
+        ray_grid_id=rg_id,
+        pixel_domain=pd,
+        fields=("D",),
+        depth=np.full((6, 8), depth_val, dtype=np.float32),
+        meters_per_unit=1.0,
+        length_unit="meter",
+        time_source="inherit_image",
+    )
+    return m
+
+
+def test_r1_point_map_only_ray_grid_preserve_offset_prefix_and_map(tmp_path):
+    seg1 = tmp_path / "seg1"
+    seg2 = tmp_path / "seg2"
+    _build_pm_only_ray_grid_dir(seg1, cam_id=10, img_id=100, rg_id="rg_pm_only", depth_val=2.0)
+    _build_pm_only_ray_grid_dir(seg2, cam_id=20, img_id=200, rg_id="rg_pm_only", depth_val=4.0)
+    assert validate_v2_dir(seg1, check_optional_sidecars=True, check_sidecar_arrays=True) == []
+    assert validate_v2_dir(seg2, check_optional_sidecars=True, check_sidecar_arrays=True) == []
+
+    # A2: id_conflict="preserve" MUST reject colliding point_map-only ray_grid_id
+    with pytest.raises(ValueError, match="ray_grid=True"):
+        merge_v2_dirs([seg1, seg2], tmp_path / "preserve_fail", id_conflict="preserve")
+
+    # A1: id_conflict="offset" namespaces rg_pm_only AND returns exact IdRemap.ray_grids
+    merged = tmp_path / "merged"
+    _, remaps = merge_v2_dirs([seg1, seg2], merged, id_conflict="offset")
+    assert validate_v2_dir(merged, check_optional_sidecars=True, check_sidecar_arrays=True) == []
+    disk_rgs = ray_depth.load_ray_grids_manifest(merged)
+    assert remaps[0].ray_grids == {"rg_pm_only": "rg_pm_only"}
+    assert remaps[1].ray_grids == {"rg_pm_only": "seg1_rg_pm_only"}
+    assert sorted(disk_rgs) == ["rg_pm_only", "seg1_rg_pm_only"]
+    pm_m = point_map.load_point_maps_manifest(merged, include_legacy=False)
+    assert pm_m.point_maps[200].ray_grid_id == "seg1_rg_pm_only"
+    assert (
+        point_map.read_point_map_header(merged / "point_maps" / "image_200.c4pm").ray_grid_id
+        == "seg1_rg_pm_only"
+    )
+
+    # A3a: renumber_v2_dir(ray_grid_prefix=...) applies to point_map-only ray_grid
+    pref_dir = tmp_path / "pref"
+    _, pref_remap = renumber_v2_dir(seg1, pref_dir, ray_grid_prefix="pref_")
+    assert validate_v2_dir(pref_dir, check_optional_sidecars=True, check_sidecar_arrays=True) == []
+    assert pref_remap.ray_grids == {"rg_pm_only": "pref_rg_pm_only"}
+    assert list(ray_depth.load_ray_grids_manifest(pref_dir)) == ["pref_rg_pm_only"]
+    assert (
+        point_map.load_point_maps_manifest(pref_dir, include_legacy=False)
+        .point_maps[100]
+        .ray_grid_id
+        == "pref_rg_pm_only"
+    )
+
+    # A3b: renumber_v2_dir(ray_grid_id_map=...) applies to point_map-only ray_grid
+    mapped_dir = tmp_path / "mapped"
+    _, map_remap = renumber_v2_dir(seg1, mapped_dir, ray_grid_id_map={"rg_pm_only": "custom_rg"})
+    assert (
+        validate_v2_dir(mapped_dir, check_optional_sidecars=True, check_sidecar_arrays=True) == []
+    )
+    assert map_remap.ray_grids == {"rg_pm_only": "custom_rg"}
+    assert list(ray_depth.load_ray_grids_manifest(mapped_dir)) == ["custom_rg"]
+    assert (
+        point_map.read_point_map_header(mapped_dir / "point_maps" / "image_100.c4pm").ray_grid_id
+        == "custom_rg"
+    )
+
+
+def test_r2_dynamic_mask_collision_loop_and_missing_file_isolation(tmp_path):
+    def _mk_mask_seg(out: Path, entries: list[tuple[int, str, bytes | None]]) -> None:
+        m = ModelV2(
+            manifest=ManifestV2(
+                clock_domain="utc_ntp",
+                time_convention="mid_exposure",
+                length_unit="meter",
+                meters_per_unit=1.0,
+            )
+        )
+        m.add_camera(CameraV2(1, 8, 6, "parametric", "PINHOLE", (8.0, 8.0, 4.0, 3.0)))
+        for iid, rel, _data in entries:
+            m.add_image(
+                ImageV2(
+                    iid,
+                    1,
+                    f"f{iid}.png",
+                    registered=True,
+                    qvec=(1.0, 0.0, 0.0, 0.0),
+                    tvec=(0.0, 0.0, 0.0),
+                    time_ns=iid * 1_000_000,
+                    extensions={"dynamic_mask_path": rel},
+                )
+            )
+        write_v2_model(out, m)
+        for _iid, rel, data in entries:
+            if data is not None:
+                p = out / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
+
+    # A4: seg0 already owns seg1/masks/a.bin -> seg1's colliding masks/a.bin MUST loop-avoid
+    s0 = tmp_path / "a4_seg0"
+    s1 = tmp_path / "a4_seg1"
+    _mk_mask_seg(s0, [(1, "masks/a.bin", b"SEG0_A"), (2, "seg1/masks/a.bin", b"SEG0_NESTED")])
+    _mk_mask_seg(s1, [(1, "masks/a.bin", b"SEG1_A")])
+    m_a4 = tmp_path / "a4_merged"
+    _, remaps = merge_v2_dirs([s0, s1], m_a4)
+    mod_a4 = read_v2_model(m_a4)
+    p1 = mod_a4.images[1].extensions["dynamic_mask_path"]
+    p2 = mod_a4.images[2].extensions["dynamic_mask_path"]
+    p3 = mod_a4.images[remaps[1].images[1]].extensions["dynamic_mask_path"]
+    assert len({p1, p2, p3}) == 3
+    assert (m_a4 / p1).read_bytes() == b"SEG0_A"
+    assert (m_a4 / p2).read_bytes() == b"SEG0_NESTED"
+    assert (m_a4 / p3).read_bytes() == b"SEG1_A"
+
+    # A5: seg0 declares missing masks/a.bin; seg1 has real masks/a.bin -> MUST NOT cross-link!
+    ms0 = tmp_path / "a5_seg0"
+    ms1 = tmp_path / "a5_seg1"
+    _mk_mask_seg(ms0, [(1, "masks/a.bin", None)])
+    _mk_mask_seg(ms1, [(1, "masks/a.bin", b"SEG1_ONLY")])
+    m_a5 = tmp_path / "a5_merged"
+    _, remaps5 = merge_v2_dirs([ms0, ms1], m_a5)
+    mod_a5 = read_v2_model(m_a5)
+    q0 = mod_a5.images[1].extensions["dynamic_mask_path"]
+    q1 = mod_a5.images[remaps5[1].images[1]].extensions["dynamic_mask_path"]
+    assert q0 != q1
+    assert not (m_a5 / q0).exists()
+    assert (m_a5 / q1).read_bytes() == b"SEG1_ONLY"
+
+    # strict_dynamic_masks=True raises FileNotFoundError on missing mask file
+    with pytest.raises(FileNotFoundError, match="masks/a.bin"):
+        merge_v2_dirs([ms0, ms1], tmp_path / "a5_strict", strict_dynamic_masks=True)
+
+
+def test_r3_corrupt_v2_images_bin_raises_not_swallowed(tmp_path):
+    d = tmp_path / "corrupt_v2_img"
+    _build_sidecar_rich_v2_dir(d)
+    (d / "images.bin").write_bytes(b"CORRUPT_DATA")
+
+    with pytest.raises((FormatMismatchError, ValueError)):
+        point_map.resolve_point_maps_times(d, include_legacy=False)
+
+    probs = point_map.validate_point_maps(d, include_legacy=False)
+    assert "point_map.v2_time_source_invalid" in {p.code for p in probs}
+
+
+def test_r4_v1_import_multi_ray_grid_dangling_symmetry_and_legacy_depth_maps(tmp_path):
+    np = pytest.importorskip("numpy")
+
+    # F1: Two image-scoped ray_grids on image 1; point_map[1] references rg_a_first
+    v1_multi = tmp_path / "v1_multi_rg"
+    shutil.copytree(MIN_SCENE, v1_multi)
+    from colmap4d import model as v1_model
+
+    view = v1_model.load_model_view(v1_multi, include_observations=False, include_tracks=False)
+    img1 = view.base.images[1]
+    cam1 = view.base.cameras[img1.camera_id]
+    pd = ray_depth.PixelDomain.resized(8, 6, cam1.width, cam1.height)
+    for rg_name in ("rg_a_first", "rg_z_second"):
+        ray_depth.write_ray_grid(
+            v1_multi,
+            ray_grid_id=rg_name,
+            binding=ray_depth.RayGridBinding(scope="image", camera_id=cam1.id, image_id=1),
+            pixel_domain=pd,
+            rays=np.zeros((6, 8, 2), dtype=np.float32),
+            ray_encoding="z_normalized",
+        )
+    # F2: Also add a dangling ray_grid (missing image 999) + dangling point_map (image 999)
+    ray_depth.write_ray_grid(
+        v1_multi,
+        ray_grid_id="rg_dangling",
+        binding=ray_depth.RayGridBinding(scope="image", camera_id=cam1.id, image_id=999),
+        pixel_domain=pd,
+        rays=np.zeros((6, 8, 2), dtype=np.float32),
+        ray_encoding="z_normalized",
+    )
+    point_map.write_unified_point_map(
+        v1_multi,
+        image_id=1,
+        camera_id=cam1.id,
+        ray_grid_id="rg_a_first",
+        pixel_domain=pd,
+        fields=("D",),
+        depth=np.full((6, 8), 2.5, dtype=np.float32),
+        time_source="inherit_image",
+    )
+    point_map.write_unified_point_map(
+        v1_multi,
+        image_id=999,
+        camera_id=cam1.id,
+        pixel_domain=pd,
+        fields=("X", "Y", "Z"),
+        xyz=np.ones((6, 8, 3), dtype=np.float32),
+        time_source="inherit_image",
+    )
+
+    out_multi = tmp_path / "v2_multi_rg"
+    import_v1_dir_to_v2(v1_multi, out_multi)
+    assert validate_v2_dir(out_multi, check_optional_sidecars=True, check_sidecar_arrays=True) == []
+    m_out = read_v2_model(out_multi)
+    assert m_out.images[1].ray_grid_id == "rg_a_first"
+    assert m_out.images[1].point_map_id == 1
+    out_rgs = ray_depth.load_ray_grids_manifest(out_multi)
+    assert "rg_dangling" not in out_rgs
+    assert sorted(out_rgs) == ["rg_a_first", "rg_z_second"]
+    assert 999 not in point_map.load_point_maps_manifest(out_multi, include_legacy=False).point_maps
+
+    # F3: Legacy v1 z_depth depth_maps.json imports cleanly into unified .c4pm
+    v1_dep = tmp_path / "v1_dep_z"
+    shutil.copytree(MIN_SCENE, v1_dep)
+    ray_depth.write_ray_grid(
+        v1_dep,
+        ray_grid_id="rg_dep_1",
+        binding=ray_depth.RayGridBinding(scope="image", camera_id=cam1.id, image_id=1),
+        pixel_domain=pd,
+        rays=np.zeros((6, 8, 2), dtype=np.float32),
+        ray_encoding="z_normalized",
+    )
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        ray_depth.write_depth_map(
+            v1_dep,
+            image_id=1,
+            camera_id=cam1.id,
+            ray_grid_id="rg_dep_1",
+            depth_kind="z_depth",
+            pixel_domain=pd,
+            values=np.full((6, 8), 4.0, dtype=np.float32),
+        )
+    out_dep = tmp_path / "v2_from_dep"
+    import_v1_dir_to_v2(v1_dep, out_dep)
+    assert validate_v2_dir(out_dep, check_optional_sidecars=True, check_sidecar_arrays=True) == []
+    assert read_v2_model(out_dep).images[1].point_map_id == 1
+    with point_map.read_point_map(out_dep, 1, allow_legacy=False) as pm_dep:
+        assert pm_dep.fields == ("D",)
+        assert np.allclose(pm_dep.depth, 4.0)
+
+    # F3b: Legacy ray_distance depth_maps.json is rejected explicitly (never silently dropped)
+    v1_rdist = tmp_path / "v1_dep_rdist"
+    shutil.copytree(MIN_SCENE, v1_rdist)
+    ray_depth.write_ray_grid(
+        v1_rdist,
+        ray_grid_id="rg_rdist_1",
+        binding=ray_depth.RayGridBinding(scope="image", camera_id=cam1.id, image_id=1),
+        pixel_domain=pd,
+        rays=np.zeros((6, 8, 2), dtype=np.float32),
+        ray_encoding="z_normalized",
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        ray_depth.write_depth_map(
+            v1_rdist,
+            image_id=1,
+            camera_id=cam1.id,
+            ray_grid_id="rg_rdist_1",
+            depth_kind="ray_distance",
+            pixel_domain=pd,
+            values=np.full((6, 8), 4.0, dtype=np.float32),
+        )
+    with pytest.raises(ValueError, match="ray_distance"):
+        import_v1_dir_to_v2(v1_rdist, tmp_path / "v2_rdist_fail")
+
+
+def test_r5_path_dot_future_version_reverse_pm_binding_and_forced_merge_domain(
+    tmp_path, monkeypatch
+):
+    # C1: Path(".") works cleanly for both fresh empty dir and overwrite=True
+    dot_dir = tmp_path / "dot_target"
+    dot_dir.mkdir()
+    m = _timed_model()
+    monkeypatch.chdir(dot_dir)
+    write_v2_model(Path("."), m)
+    assert validate_v2_dir(dot_dir) == []
+    write_v2_model(Path("."), m, overwrite=True)
+    assert validate_v2_dir(dot_dir) == []
+    monkeypatch.chdir(tmp_path)
+
+    # C2: Future format_version=99 MUST NOT be recognized as v2 or overwritten
+    fut_dir = tmp_path / "future_v99"
+    fut_dir.mkdir()
+    (fut_dir / "manifest.json").write_text(
+        json.dumps({"format": FORMAT_NAME, "format_version": 99}), encoding="utf-8"
+    )
+    assert not is_v2_model_dir(fut_dir)
+    with pytest.raises(LegacyDirectoryOverwriteError):
+        write_v2_model(fut_dir, m, overwrite=True)
+
+    # B4: Reverse check catches point_maps.json entry unreferenced by ImageV2.point_map_id=None
+    rev_dir = tmp_path / "rev_pm"
+    _build_sidecar_rich_v2_dir(rev_dir)
+    m_rev = read_v2_model(rev_dir)
+    m_rev.images[100].point_map_id = None
+    # Rewrite only images.bin while leaving point_maps.json with image 100
+    from colmap4d.v2.binary import write_table_file
+
+    write_table_file(rev_dir / "images.bin", "images", m_rev.images)
+    codes = {p.code for p in validate_v2_dir(rev_dir, check_optional_sidecars=True)}
+    assert "v2.point_map_unreferenced_by_image" in codes
+
+    # D2: Forced merge (check_clock_domain=False) clears conflicting domain/convention/scale
+    m_a = _timed_model(clock_domain="utc_ntp", time_convention="mid_exposure", meters_per_unit=1.0)
+    m_b = _timed_model(
+        clock_domain="other_clock", time_convention="start_exposure", meters_per_unit=0.5
+    )
+    merged_forced, _ = merge_v2_models([m_a, m_b], check_clock_domain=False)
+    assert merged_forced.manifest.clock_domain is None
+    assert merged_forced.manifest.time_convention is None
+    assert merged_forced.manifest.meters_per_unit is None
+
+
+@pytest.mark.skipif(
+    REAL_V4_RAY_DIR is None or not REAL_V4_RAY_DIR.is_dir(),
+    reason=(
+        "set COLMAP4D_REAL_V4_RAY_DIR to a real Pi4 v4 unified-point_map + ray_grid artifact "
+        "(e.g. pi4-300f-unified-pm-v4/sparse/0)"
+    ),
+)
+def test_real_v4_ray_grid_point_map_import_crop_renumber_merge_strip(tmp_path):
+    """End-to-end READ-ONLY test on real Pi4 v4 unified-point_map + ray_grid artifact.
+
+    Scope note: this real artifact is monocular (300 PINHOLE cameras, 300 images, 300 unified
+    fields=('D',) .c4pm depth maps, 300 image-scoped .c4ray ray_grids pi4_image_1..300) with
+    0 points2D, 0 points3D, and 0 tracks. It validates real RayGrid + unified PointMap import,
+    50-frame crop, compact renumber + ray_grid_prefix, colliding-segment merge_v2_dirs,
+    lift_point_map_to_local_xyz equivalence, strip, and source immutability — NOT real tracks.
+    """
+    np = pytest.importorskip("numpy")
+    assert REAL_V4_RAY_DIR is not None
+
+    def _dir_sig(root: Path) -> list[tuple[str, int, int]]:
+        out = []
+        for p in sorted(root.rglob("*")):
+            st = p.stat()
+            out.append((str(p.relative_to(root)), st.st_size, st.st_mtime_ns))
+        return out
+
+    sig_before = _dir_sig(REAL_V4_RAY_DIR)
+
+    # 1. Read-only import of full real v4 artifact (300 frames, 300 .c4pm D, 300 .c4ray)
+    v2_full = tmp_path / "real_v4_full"
+    import_v1_dir_to_v2(REAL_V4_RAY_DIR, v2_full)
+    assert validate_v2_dir(v2_full, check_optional_sidecars=True) == []
+    m_full = read_v2_model(v2_full)
+    assert len(m_full.images) == 300
+    assert len(m_full.points3D) == 0
+    assert len(m_full.tracks) == 0
+    assert m_full.images[1].point_map_id == 1
+    assert m_full.images[1].ray_grid_id == "pi4_image_1"
+    assert len(ray_depth.load_ray_grids_manifest(v2_full)) == 300
+
+    # 2. Crop to a 50-frame window (frames 1..50) and verify zero orphan sidecars
+    v2_50 = tmp_path / "real_v4_50f"
+    crop_v2_dir(v2_full, v2_50, image_ids=range(1, 51), drop_unused_cameras=True)
+    assert validate_v2_dir(v2_50, check_optional_sidecars=True) == []
+    assert len(read_v2_model(v2_50).images) == 50
+    assert len(list((v2_50 / "point_maps").glob("*.c4pm"))) == 50
+    assert len(list((v2_50 / "ray_grids").glob("*.c4ray"))) == 50
+
+    # 3. Compact renumber with ray_grid_prefix on a 5-frame subset & verify lifted XYZ equality
+    v2_sub = tmp_path / "real_v4_sub"
+    crop_v2_dir(v2_50, v2_sub, image_ids=[1, 10, 25, 40, 50], drop_unused_cameras=True)
+    v2_renum = tmp_path / "real_v4_renum"
+    _, remap = renumber_v2_dir(v2_sub, v2_renum, compact=True, ray_grid_prefix="v2_")
+    assert validate_v2_dir(v2_renum, check_optional_sidecars=True, check_sidecar_arrays=True) == []
+    assert remap.images == {1: 1, 10: 2, 25: 3, 40: 4, 50: 5}
+    assert remap.ray_grids["pi4_image_25"] == "v2_pi4_image_25"
+    rg_h = ray_depth.read_ray_grid_header(v2_renum / "ray_grids" / "v2_pi4_image_25.c4ray")
+    assert rg_h.binding == ray_depth.RayGridBinding(scope="image", camera_id=3, image_id=3)
+    pm_h = point_map.read_point_map_header(v2_renum / "point_maps" / "image_3.c4pm")
+    assert pm_h.image_id == 3 and pm_h.camera_id == 3 and pm_h.ray_grid_id == "v2_pi4_image_25"
+
+    # Verify lifted local XYZ from renumbered v2 matches original read-only v4 frame 25 bit-exact
+    with (
+        point_map.read_point_map(REAL_V4_RAY_DIR, 25, allow_legacy=False) as src_pm,
+        point_map.read_point_map(v2_renum, 3, allow_legacy=False) as dst_pm,
+    ):
+        src_rg = ray_depth.read_ray_grid(REAL_V4_RAY_DIR, "pi4_image_25")
+        dst_rg = ray_depth.read_ray_grid(v2_renum, "v2_pi4_image_25")
+        src_xyz, src_ok = point_map.lift_point_map_to_local_xyz(src_pm, ray_grid=src_rg)
+        dst_xyz, dst_ok = point_map.lift_point_map_to_local_xyz(dst_pm, ray_grid=dst_rg)
+        assert np.array_equal(src_ok, dst_ok)
+        assert np.array_equal(src_xyz, dst_xyz)
+
+    # 4. Colliding-window merge_v2_dirs (two compacted 3-frame windows sharing IDs 1..3)
+    w1 = tmp_path / "win1"
+    w2 = tmp_path / "win2"
+    crop_v2_dir(v2_50, w1, image_ids=[1, 2, 3], drop_unused_cameras=True, compact_ids=True)
+    crop_v2_dir(v2_50, w2, image_ids=[48, 49, 50], drop_unused_cameras=True, compact_ids=True)
+    merged_v4 = tmp_path / "real_v4_merged"
+    _, m_remaps = merge_v2_dirs([w1, w2], merged_v4, id_conflict="offset")
+    assert validate_v2_dir(merged_v4, check_optional_sidecars=True, check_sidecar_arrays=True) == []
+    assert len(read_v2_model(merged_v4).images) == 6
+    assert len(ray_depth.load_ray_grids_manifest(merged_v4)) == 6
+    assert set(m_remaps[0].ray_grids.values()).isdisjoint(m_remaps[1].ray_grids.values())
+
+    # 5. Strip point_maps while preserving ray_grids
+    stripped_v4 = tmp_path / "real_v4_stripped"
+    strip_point_maps(v2_renum, stripped_v4)
+    assert not (stripped_v4 / "point_maps.json").exists()
+    assert (stripped_v4 / "ray_grids.json").is_file()
+    assert validate_v2_dir(stripped_v4, check_optional_sidecars=True) == []
+
+    # 6. Prove real source v4 artifact is 100% untouched
+    assert _dir_sig(REAL_V4_RAY_DIR) == sig_before

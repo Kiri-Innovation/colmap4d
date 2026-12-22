@@ -314,6 +314,20 @@ def validate_v2_model(
                 continue
             forward_obs.add((iid, p2d_idx, pid))
 
+    # 2b. Reverse PointMap -> Image binding check (point_maps.json entries must be linked back)
+    if check_optional_sidecars and model_dir is not None and pm_manifest is not None:
+        for pm_iid in sorted(pm_manifest.point_maps):
+            img = model.images.get(pm_iid)
+            if img is not None and img.point_map_id != pm_iid:
+                problems.append(
+                    Problem(
+                        ERROR,
+                        "v2.point_map_unreferenced_by_image",
+                        f"{POINT_MAPS_JSON} defines entry for image {pm_iid} but "
+                        f"images[{pm_iid}].point_map_id is {img.point_map_id!r}",
+                    )
+                )
+
     # 3. Point3D: inverse observations + forward Point3D -> Track links
     inverse_obs: set[tuple[int, int, int]] = set()
     p3d_to_track: dict[int, int] = {}
