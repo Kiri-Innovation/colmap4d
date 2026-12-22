@@ -32,6 +32,7 @@ from colmap4d.ray_depth import (
     write_ray_grids_manifest,
 )
 from colmap4d.v2.binary import (
+    DEFAULT_SENSORS_TABLE_PATH,
     resolve_table_path,
     staged_v2_directory,
     write_manifest,
@@ -46,6 +47,7 @@ from colmap4d.v2.schema import (
     ObservationRef,
     Point2DV2,
     Point3DV2,
+    SensorV2,
     TrackV2,
     check_optional_int64_ns,
     check_uint32,
@@ -63,6 +65,7 @@ class IdRemap:
     tracks: dict[int, int] = field(default_factory=dict)
     point_maps: dict[int, int] = field(default_factory=dict)
     ray_grids: dict[str, str] = field(default_factory=dict)
+    sensors: dict[int, int] = field(default_factory=dict)
 
 
 def _clone_manifest(m: ManifestV2) -> ManifestV2:
@@ -210,11 +213,13 @@ def renumber_v2_model(
     point3d_id_map: Mapping[int, int] | None = None,
     track_id_map: Mapping[int, int] | None = None,
     ray_grid_id_map: Mapping[str, str] | None = None,
+    sensor_id_map: Mapping[int, int] | None = None,
     camera_offset: int = 0,
     image_offset: int = 0,
     point3d_offset: int = 0,
     track_offset: int = 0,
     ray_grid_prefix: str = "",
+    sensor_offset: int = 0,
     compact: bool = False,
     registry: FieldRegistry | None = None,
     _extra_ray_grid_ids: Iterable[str] | None = None,
@@ -222,7 +227,7 @@ def renumber_v2_model(
     """Return a new ``ModelV2`` with all IDs & cross-references remapped consistently.
 
     By default (``compact=False`` and zero offsets), preserves non-contiguous IDs verbatim.
-    Guarantees collision-free remapping of ``point_map_id`` and optional ``ray_grid_id``.
+    Guarantees collision-free remapping of ``point_map_id``, ``ray_grid_id``, and ``sensor_id``.
     """
     cam_map = _build_id_map(
         model.cameras.keys(),
@@ -255,6 +260,14 @@ def renumber_v2_model(
         compact=compact,
         kind="track",
         check_fn=check_uint64,
+    )
+    sen_map = _build_id_map(
+        model.sensors.keys(),
+        explicit_map=sensor_id_map,
+        offset=sensor_offset,
+        compact=compact,
+        kind="sensor",
+        check_fn=check_uint32,
     )
     rg_map = _build_ray_grid_map(
         _collect_model_ray_grid_ids(model, extra_ray_grid_ids=_extra_ray_grid_ids),
@@ -332,6 +345,16 @@ def renumber_v2_model(
                 point_map_id=new_pm_id,
                 ray_grid_id=None if img.ray_grid_id is None else rg_map[img.ray_grid_id],
                 extensions=dict(img.extensions),
+                sensor_id=None if img.sensor_id is None else sen_map[img.sensor_id],
+            )
+
+        new_sensors: dict[int, SensorV2] = {}
+        for old_sid, sen in model.sensors.items():
+            nsid = sen_map[old_sid]
+            new_sensors[nsid] = SensorV2(
+                sensor_id=nsid,
+                name=sen.name,
+                extensions=dict(sen.extensions),
             )
 
         new_points: dict[int, Point3DV2] = {}
@@ -360,13 +383,19 @@ def renumber_v2_model(
                 extensions=dict(trk.extensions),
             )
 
+    out_manifest = _clone_manifest(model.manifest)
+    if new_sensors and "sensors" not in out_manifest.tables:
+        out_manifest.tables["sensors"] = DEFAULT_SENSORS_TABLE_PATH
+        out_manifest.revalidate()
+
     return (
         ModelV2(
-            manifest=_clone_manifest(model.manifest),
+            manifest=out_manifest,
             cameras=new_cameras,
             images=new_images,
             points3D=new_points,
             tracks=new_tracks,
+            sensors=new_sensors,
         ),
         IdRemap(
             cameras=cam_map,
@@ -375,6 +404,7 @@ def renumber_v2_model(
             tracks=trk_map,
             point_maps=pm_map,
             ray_grids=rg_map,
+            sensors=sen_map,
         ),
     )
 
@@ -390,6 +420,7 @@ def crop_v2_model(
     drop_unobserved_points: bool = False,
     drop_empty_tracks: bool = True,
     drop_unused_cameras: bool = False,
+    drop_unused_sensors: bool = False,
     compact_ids: bool = False,
     registry: FieldRegistry | None = None,
 ) -> ModelV2:
@@ -466,9 +497,12 @@ def crop_v2_model(
 
         new_images: dict[int, ImageV2] = {}
         used_cameras: set[int] = set()
+        used_sensors: set[int] = set()
         for iid in sorted(keep_images):
             img = model.images[iid]
             used_cameras.add(img.camera_id)
+            if img.sensor_id is not None:
+                used_sensors.add(img.sensor_id)
             new_p2d = [
                 Point2DV2(
                     x=p.x,
@@ -489,6 +523,7 @@ def crop_v2_model(
                 point_map_id=img.point_map_id,
                 ray_grid_id=img.ray_grid_id,
                 extensions=dict(img.extensions),
+                sensor_id=img.sensor_id,
             )
 
         keep_cameras = used_cameras if drop_unused_cameras else set(model.cameras.keys())
@@ -507,6 +542,17 @@ def crop_v2_model(
             if cid in keep_cameras
         }
 
+        keep_sensors = used_sensors if drop_unused_sensors else set(model.sensors.keys())
+        new_sensors = {
+            sid: SensorV2(
+                sensor_id=sen.sensor_id,
+                name=sen.name,
+                extensions=dict(sen.extensions),
+            )
+            for sid, sen in model.sensors.items()
+            if sid in keep_sensors
+        }
+
         new_tracks: dict[int, TrackV2] = {}
         for tid in sorted(keep_tracks):
             trk = model.tracks[tid]
@@ -520,12 +566,20 @@ def crop_v2_model(
                 extensions=dict(trk.extensions),
             )
 
+    crop_manifest = _clone_manifest(model.manifest)
+    if new_sensors and "sensors" not in crop_manifest.tables:
+        crop_manifest.tables["sensors"] = DEFAULT_SENSORS_TABLE_PATH
+        crop_manifest.revalidate()
+    elif not new_sensors and drop_unused_sensors and "sensors" in crop_manifest.tables:
+        del crop_manifest.tables["sensors"]
+
     cropped = ModelV2(
-        manifest=_clone_manifest(model.manifest),
+        manifest=crop_manifest,
         cameras=new_cameras,
         images=new_images,
         points3D=new_points,
         tracks=new_tracks,
+        sensors=new_sensors,
     )
     if compact_ids:
         cropped, _ = renumber_v2_model(cropped, compact=True, registry=registry)
@@ -657,13 +711,22 @@ def merge_v2_models(
             ):
                 base_manifest.meters_per_unit = None
 
+    if any(m.sensors or ("sensors" in m.manifest.tables) for m in models):
+        if "sensors" not in base_manifest.tables:
+            first_sen_path = next(
+                (m.manifest.tables["sensors"] for m in models if "sensors" in m.manifest.tables),
+                DEFAULT_SENSORS_TABLE_PATH,
+            )
+            base_manifest.tables["sensors"] = first_sen_path
+            base_manifest.revalidate()
+
     merged = ModelV2(manifest=base_manifest)
     remaps: list[IdRemap] = []
     used_rg_ids: set[str] = set()
     used_pm_ids: set[int] = set()
 
     for idx, seg in enumerate(models):
-        cam_off = img_off = p3d_off = trk_off = 0
+        cam_off = img_off = p3d_off = trk_off = sen_off = 0
         rg_explicit: dict[str, str] | None = None
         extra_rg = (
             _extra_ray_grid_ids_per_model[idx]
@@ -680,14 +743,15 @@ def merge_v2_models(
             img_col = bool(set(seg.images) & set(merged.images))
             p3d_col = bool(set(seg.points3D) & set(merged.points3D))
             trk_col = bool(set(seg.tracks) & set(merged.tracks))
+            sen_col = bool(set(seg.sensors) & set(merged.sensors))
             rg_col = seg_rg_ids & used_rg_ids
             pm_col = seg_pm_ids & used_pm_ids
             if id_conflict == "preserve":
-                if cam_col or img_col or p3d_col or trk_col or rg_col or pm_col:
+                if cam_col or img_col or p3d_col or trk_col or sen_col or rg_col or pm_col:
                     raise ValueError(
                         f"segment {idx} has colliding IDs under id_conflict='preserve' "
                         f"(cam={cam_col}, img={img_col}, p3d={p3d_col}, trk={trk_col}, "
-                        f"ray_grid={bool(rg_col)}, point_map={bool(pm_col)})"
+                        f"sensor={sen_col}, ray_grid={bool(rg_col)}, point_map={bool(pm_col)})"
                     )
             else:
                 if cam_col and merged.cameras:
@@ -699,6 +763,8 @@ def merge_v2_models(
                     p3d_off = max(merged.points3D) + 1 - min(seg.points3D)
                 if trk_col and merged.tracks:
                     trk_off = max(merged.tracks) + 1 - min(seg.tracks)
+                if sen_col and merged.sensors:
+                    sen_off = max(merged.sensors) + 1 - min(seg.sensors)
                 if rg_col:
                     rg_explicit = {}
                     local_used = set(used_rg_ids)
@@ -716,6 +782,7 @@ def merge_v2_models(
             image_offset=img_off,
             point3d_offset=p3d_off,
             track_offset=trk_off,
+            sensor_offset=sen_off,
             ray_grid_id_map=rg_explicit,
             compact=False,
             registry=registry,
@@ -741,6 +808,7 @@ def merge_v2_models(
                 tracks=remap.tracks,
                 point_maps=pm_fix,
                 ray_grids=remap.ray_grids,
+                sensors=remap.sensors,
             )
 
         remaps.append(remap)
@@ -752,6 +820,7 @@ def merge_v2_models(
         merged.images.update(shifted.images)
         merged.points3D.update(shifted.points3D)
         merged.tracks.update(shifted.tracks)
+        merged.sensors.update(shifted.sensors)
 
     if track_merges:
         for target_tid, source_tid in track_merges:
@@ -787,6 +856,7 @@ def _identity_remap_for_model(model: ModelV2) -> IdRemap:
         tracks={tid: tid for tid in model.tracks},
         point_maps={pm: pm for pm in pm_ids},
         ray_grids={rg: rg for rg in rg_ids},
+        sensors={sid: sid for sid in model.sensors},
     )
 
 
@@ -1044,17 +1114,26 @@ def _write_staged_model_with_sidecars(
                     shutil.copy2(src_mask, dst_mask)
                     copied_paths.add(dst_rel)
 
-    # 4. Write all 4 core tables + manifest into stage_dir and validate before commit
+    # 4. Write all core tables (+ optional sensors) + manifest into stage_dir & validate
+    manifest_to_write = out_model.manifest
+    if out_model.sensors and "sensors" not in manifest_to_write.tables:
+        manifest_to_write = _clone_manifest(manifest_to_write)
+        manifest_to_write.tables["sensors"] = DEFAULT_SENSORS_TABLE_PATH
+        manifest_to_write.revalidate()
     table_data = {
         "cameras": out_model.cameras,
         "images": out_model.images,
         "points3D": out_model.points3D,
         "tracks": out_model.tracks,
     }
-    for table in ("cameras", "images", "points3D", "tracks"):
-        tpath = resolve_table_path(stage_dir, out_model.manifest, table)
+    tables_to_write = ["cameras", "images", "points3D", "tracks"]
+    if "sensors" in manifest_to_write.tables:
+        table_data["sensors"] = out_model.sensors
+        tables_to_write.append("sensors")
+    for table in tables_to_write:
+        tpath = resolve_table_path(stage_dir, manifest_to_write, table)
         write_table_file(tpath, table, table_data[table], registry=registry)
-    write_manifest(stage_dir, out_model.manifest)
+    write_manifest(stage_dir, manifest_to_write)
 
     problems = validate_v2_dir(stage_dir, check_optional_sidecars=True, registry=registry)
     if exit_code(problems) != 0:
@@ -1069,6 +1148,7 @@ def _write_staged_model_with_sidecars(
             tracks=rmp.tracks,
             point_maps=rmp.point_maps,
             ray_grids=dict(effective_rg_maps[idx]),
+            sensors=rmp.sensors,
         )
         for idx, (_sd, _sm, rmp) in enumerate(sources)
     ]
@@ -1086,6 +1166,7 @@ def crop_v2_dir(
     drop_unobserved_points: bool = False,
     drop_empty_tracks: bool = True,
     drop_unused_cameras: bool = False,
+    drop_unused_sensors: bool = False,
     compact_ids: bool = False,
     overwrite: bool = False,
     copy_point_maps: bool = True,
@@ -1111,6 +1192,7 @@ def crop_v2_dir(
         drop_unobserved_points=drop_unobserved_points,
         drop_empty_tracks=drop_empty_tracks,
         drop_unused_cameras=drop_unused_cameras,
+        drop_unused_sensors=drop_unused_sensors,
         compact_ids=False,
         registry=reg,
     )
@@ -1129,6 +1211,7 @@ def crop_v2_dir(
             tracks=base_id_remap.tracks,
             point_maps=base_id_remap.point_maps,
             ray_grids={rg: rg for rg in extra_rg_ids},
+            sensors=base_id_remap.sensors,
         )
 
     with staged_v2_directory(dst, overwrite=overwrite) as stage_dir:
@@ -1154,11 +1237,13 @@ def renumber_v2_dir(
     point3d_id_map: Mapping[int, int] | None = None,
     track_id_map: Mapping[int, int] | None = None,
     ray_grid_id_map: Mapping[str, str] | None = None,
+    sensor_id_map: Mapping[int, int] | None = None,
     camera_offset: int = 0,
     image_offset: int = 0,
     point3d_offset: int = 0,
     track_offset: int = 0,
     ray_grid_prefix: str = "",
+    sensor_offset: int = 0,
     compact: bool = False,
     overwrite: bool = False,
     copy_point_maps: bool = True,
@@ -1182,11 +1267,13 @@ def renumber_v2_dir(
         point3d_id_map=point3d_id_map,
         track_id_map=track_id_map,
         ray_grid_id_map=ray_grid_id_map,
+        sensor_id_map=sensor_id_map,
         camera_offset=camera_offset,
         image_offset=image_offset,
         point3d_offset=point3d_offset,
         track_offset=track_offset,
         ray_grid_prefix=ray_grid_prefix,
+        sensor_offset=sensor_offset,
         compact=compact,
         registry=reg,
         _extra_ray_grid_ids=extra_rg_ids,

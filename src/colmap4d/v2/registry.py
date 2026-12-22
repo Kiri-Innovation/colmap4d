@@ -25,7 +25,7 @@ from typing import Any
 
 REGISTRY_FORMAT = "colmap4d.v2.fields"
 REGISTRY_VERSION = 1
-V2_TABLE_NAMES = ("cameras", "images", "points3D", "tracks")
+V2_TABLE_NAMES = ("cameras", "images", "points3D", "tracks", "sensors")
 
 _VEC_TYPE_RE = re.compile(r"^(float32|float64)\[([1-9][0-9]*)\]$")
 _INT64_MIN = -(1 << 63)

@@ -58,18 +58,21 @@ from colmap4d.v2.schema import (
     ObservationRef,
     Point2DV2,
     Point3DV2,
+    SensorV2,
     TrackV2,
     check_uint32,
     check_uint64,
 )
 
 MANIFEST_JSON = "manifest.json"
+DEFAULT_SENSORS_TABLE_PATH = "sensors.bin"
 
 TABLE_MAGICS: dict[str, bytes] = {
     "cameras": b"C4V2CAM\x00",
     "images": b"C4V2IMG\x00",
     "points3D": b"C4V2P3D\x00",
     "tracks": b"C4V2TRK\x00",
+    "sensors": b"C4V2SEN\x00",
 }
 
 _FILE_HEADER = struct.Struct("<8sHHIQQQQQQ")  # 64 bytes
@@ -88,12 +91,14 @@ _IMG_FLAG_HAS_POSE = 0x02
 _IMG_FLAG_HAS_TIME = 0x04
 _IMG_FLAG_HAS_POINT_MAP = 0x08
 _IMG_FLAG_HAS_RAY_GRID = 0x10
+_IMG_FLAG_HAS_SENSOR = 0x20
 _IMG_FLAGS_KNOWN = (
     _IMG_FLAG_REGISTERED
     | _IMG_FLAG_HAS_POSE
     | _IMG_FLAG_HAS_TIME
     | _IMG_FLAG_HAS_POINT_MAP
     | _IMG_FLAG_HAS_RAY_GRID
+    | _IMG_FLAG_HAS_SENSOR
 )
 _POSE_STRUCT = struct.Struct("<ddddddd")  # qw qx qy qz tx ty tz
 _P2D_STRUCT = struct.Struct("<ddQ")  # x, y, point3d_id (or INVALID_POINT3D_ID)
@@ -105,6 +110,7 @@ _P3D_FLAGS_KNOWN = _P3D_FLAG_HAS_TIME | _P3D_FLAG_HAS_TRACK
 _OBS_STRUCT = struct.Struct("<II")  # image_id(u32), point2d_idx(u32)
 
 _TRK_CORE = struct.Struct("<QI")  # track_id(u64), member_count(u32)
+_SEN_CORE = struct.Struct("<IH")  # sensor_id(u32), name_utf8_byte_len(u16)
 
 _U16 = struct.Struct("<H")
 _U32 = struct.Struct("<I")
@@ -682,6 +688,8 @@ def _encode_image_record(img: ImageV2, name_to_fid: dict[str, tuple[int, FieldSp
         flags |= _IMG_FLAG_HAS_POINT_MAP
     if img.ray_grid_id is not None:
         flags |= _IMG_FLAG_HAS_RAY_GRID
+    if img.sensor_id is not None:
+        flags |= _IMG_FLAG_HAS_SENSOR
 
     buf = bytearray(_IMG_CORE.pack(img.image_id, img.camera_id, flags, 0, len(name_bytes)))
     buf += name_bytes
@@ -696,6 +704,8 @@ def _encode_image_record(img: ImageV2, name_to_fid: dict[str, tuple[int, FieldSp
         rg_bytes = img.ray_grid_id.encode("utf-8")
         buf += _U16.pack(len(rg_bytes))
         buf += rg_bytes
+    if img.sensor_id is not None:
+        buf += _U32.pack(img.sensor_id)
 
     buf += _U32.pack(len(img.points2D))
     for pt in img.points2D:
@@ -763,6 +773,13 @@ def _decode_image_record(
             raise ValueError(f"{context}: invalid UTF-8 image ray_grid_id") from exc
         off += rg_len
 
+    sensor_id = None
+    if flags & _IMG_FLAG_HAS_SENSOR:
+        if off + 4 > end:
+            raise ValueError(f"{context}: truncated image sensor_id")
+        (sensor_id,) = _U32.unpack_from(data, off)
+        off += 4
+
     if off + 4 > end:
         raise ValueError(f"{context}: truncated image points2D count")
     (n2d,) = _U32.unpack_from(data, off)
@@ -794,6 +811,7 @@ def _decode_image_record(
         point_map_id=point_map_id,
         ray_grid_id=ray_grid_id,
         extensions=exts,
+        sensor_id=sensor_id,
     )
 
 
@@ -913,23 +931,63 @@ def _decode_track_record(
     return TrackV2(track_id=tid, point3d_ids=pids, extensions=exts)
 
 
+def _encode_sensor_record(sen: SensorV2, name_to_fid: dict[str, tuple[int, FieldSpec]]) -> bytes:
+    if sen.name is None:
+        name_bytes = b""
+    else:
+        name_bytes = sen.name.encode("utf-8")
+        if len(name_bytes) > 0xFFFF:
+            raise ValueError(f"sensor {sen.sensor_id}: name too long ({len(name_bytes)} bytes)")
+    head = _SEN_CORE.pack(sen.sensor_id, len(name_bytes))
+    return head + name_bytes + _encode_ext_block(sen.extensions, name_to_fid)
+
+
+def _decode_sensor_record(
+    data: bytes, expected_id: int, fid_map: dict[int, FileExtensionColumn], context: str
+) -> SensorV2:
+    end = len(data)
+    if _SEN_CORE.size > end:
+        raise ValueError(f"{context}: truncated sensor record")
+    sid, name_len = _SEN_CORE.unpack_from(data, 0)
+    if sid != expected_id:
+        raise ValueError(f"{context}: record sensor_id {sid} != index id {expected_id}")
+    off = _SEN_CORE.size
+    if off + name_len > end:
+        raise ValueError(f"{context}: truncated sensor name")
+    if name_len == 0:
+        name: str | None = None
+    else:
+        try:
+            name = data[off : off + name_len].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{context}: invalid UTF-8 sensor name") from exc
+    off += name_len
+    exts, off = _decode_ext_block(data, off, end, fid_map, context)
+    if off != end:
+        raise ValueError(f"{context}: trailing bytes in sensor record ({end - off} bytes)")
+    return SensorV2(sensor_id=sid, name=name, extensions=exts)
+
+
 _ENCODERS = {
     "cameras": _encode_camera_record,
     "images": _encode_image_record,
     "points3D": _encode_point3d_record,
     "tracks": _encode_track_record,
+    "sensors": _encode_sensor_record,
 }
 _DECODERS = {
     "cameras": _decode_camera_record,
     "images": _decode_image_record,
     "points3D": _decode_point3d_record,
     "tracks": _decode_track_record,
+    "sensors": _decode_sensor_record,
 }
 _ID_TYPES = {
     "cameras": "uint32",
     "images": "uint32",
     "points3D": "uint64",
     "tracks": "uint64",
+    "sensors": "uint32",
 }
 
 
@@ -1156,9 +1214,7 @@ class TableRandomAccessReader:
             )
         rid, rec_off, rec_len = self._read_index_at(index)
         if rec_off < self.header.payload_offset or rec_off + rec_len > self.header.file_size:
-            raise ValueError(
-                f"{self.path}: index entry {index} (id={rid}) out of payload bounds"
-            )
+            raise ValueError(f"{self.path}: index entry {index} (id={rid}) out of payload bounds")
         self._fh.seek(rec_off)
         rec_bytes = self._fh.read(rec_len)
         if len(rec_bytes) != rec_len:

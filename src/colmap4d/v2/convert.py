@@ -28,6 +28,7 @@ from colmap4d.ray_depth import (
     write_ray_grids_manifest,
 )
 from colmap4d.v2.binary import (
+    DEFAULT_SENSORS_TABLE_PATH,
     resolve_table_path,
     staged_v2_directory,
     write_manifest,
@@ -479,16 +480,35 @@ def import_v1_dir_to_v2(
                 )
 
         # 3. Write core tables + manifest into stage_dir & validate before commit
+        manifest_to_write = m.manifest
+        if m.sensors and "sensors" not in manifest_to_write.tables:
+            tables = dict(manifest_to_write.tables)
+            tables["sensors"] = DEFAULT_SENSORS_TABLE_PATH
+            manifest_to_write = ManifestV2(
+                format=manifest_to_write.format,
+                format_version=manifest_to_write.format_version,
+                time_unit=manifest_to_write.time_unit,
+                clock_domain=manifest_to_write.clock_domain,
+                time_convention=manifest_to_write.time_convention,
+                length_unit=manifest_to_write.length_unit,
+                meters_per_unit=manifest_to_write.meters_per_unit,
+                tables=tables,
+                extra=dict(manifest_to_write.extra),
+            )
         table_data = {
             "cameras": m.cameras,
             "images": m.images,
             "points3D": m.points3D,
             "tracks": m.tracks,
         }
-        for table in ("cameras", "images", "points3D", "tracks"):
-            tpath = resolve_table_path(stage_dir, m.manifest, table)
+        tables_to_write = ["cameras", "images", "points3D", "tracks"]
+        if "sensors" in manifest_to_write.tables:
+            table_data["sensors"] = m.sensors
+            tables_to_write.append("sensors")
+        for table in tables_to_write:
+            tpath = resolve_table_path(stage_dir, manifest_to_write, table)
             write_table_file(tpath, table, table_data[table], registry=reg)
-        write_manifest(stage_dir, m.manifest)
+        write_manifest(stage_dir, manifest_to_write)
 
         problems = validate_v2_dir(stage_dir, check_optional_sidecars=True, registry=reg)
         if exit_code(problems) != 0:
@@ -564,16 +584,35 @@ def strip_point_maps(
                     dst_mask.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src_mask, dst_mask)
 
+        manifest_to_write = m.manifest
+        if m.sensors and "sensors" not in manifest_to_write.tables:
+            tables = dict(manifest_to_write.tables)
+            tables["sensors"] = DEFAULT_SENSORS_TABLE_PATH
+            manifest_to_write = ManifestV2(
+                format=manifest_to_write.format,
+                format_version=manifest_to_write.format_version,
+                time_unit=manifest_to_write.time_unit,
+                clock_domain=manifest_to_write.clock_domain,
+                time_convention=manifest_to_write.time_convention,
+                length_unit=manifest_to_write.length_unit,
+                meters_per_unit=manifest_to_write.meters_per_unit,
+                tables=tables,
+                extra=dict(manifest_to_write.extra),
+            )
         table_data = {
             "cameras": m.cameras,
             "images": m.images,
             "points3D": m.points3D,
             "tracks": m.tracks,
         }
-        for table in ("cameras", "images", "points3D", "tracks"):
-            tpath = resolve_table_path(stage_dir, m.manifest, table)
+        tables_to_write = ["cameras", "images", "points3D", "tracks"]
+        if "sensors" in manifest_to_write.tables:
+            table_data["sensors"] = m.sensors
+            tables_to_write.append("sensors")
+        for table in tables_to_write:
+            tpath = resolve_table_path(stage_dir, manifest_to_write, table)
             write_table_file(tpath, table, table_data[table], registry=reg)
-        write_manifest(stage_dir, m.manifest)
+        write_manifest(stage_dir, manifest_to_write)
 
         problems = validate_v2_dir(stage_dir, check_optional_sidecars=True, registry=reg)
         if exit_code(problems) != 0:

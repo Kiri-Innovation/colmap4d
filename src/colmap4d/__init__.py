@@ -73,7 +73,7 @@ from colmap4d.sidecar import (
     write_times_txt,
 )
 
-__version__ = "2.0.0.dev0"
+__version__ = "2.0.0.dev1"
 
 __all__ = [
     "TIMELESS",

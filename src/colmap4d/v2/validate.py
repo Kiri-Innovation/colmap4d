@@ -162,6 +162,21 @@ def validate_v2_model(
                         )
                     )
 
+    # 1b. Sensors (optional physical camera-position identities; duplicate names allowed)
+    for sid, sen in model.sensors.items():
+        if sen.sensor_id != sid:
+            problems.append(
+                Problem(
+                    ERROR,
+                    "v2.sensor_id_mismatch",
+                    f"sensors key {sid} != sen.sensor_id {sen.sensor_id}",
+                )
+            )
+        try:
+            sen.revalidate(registry=reg)
+        except Exception as exc:
+            problems.append(Problem(ERROR, "v2.sensor_invalid", f"sensor {sid}: {exc}"))
+
     # 2. Images & forward Point2D -> Point3D links
     any_timed = False
     forward_obs: set[tuple[int, int, int]] = set()  # (image_id, point2d_idx, point3d_id)
@@ -188,6 +203,14 @@ def validate_v2_model(
                     ERROR,
                     "v2.image_missing_camera",
                     f"image {iid} references missing camera_id {img.camera_id}",
+                )
+            )
+        if img.sensor_id is not None and img.sensor_id not in model.sensors:
+            problems.append(
+                Problem(
+                    ERROR,
+                    "v2.image_missing_sensor",
+                    f"image {iid} references missing sensor_id {img.sensor_id}",
                 )
             )
         if img.time_ns is not None:
@@ -566,7 +589,10 @@ def validate_v2_dir(
 
     tables_out: dict[str, dict] = {}
     problems: list[Problem] = []
-    for table in ("cameras", "images", "points3D", "tracks"):
+    tables_to_read = ["cameras", "images", "points3D", "tracks"]
+    if "sensors" in manifest.tables:
+        tables_to_read.append("sensors")
+    for table in tables_to_read:
         try:
             tpath = resolve_table_path(d, manifest, table)
             _, recs = read_table_file(tpath, table, registry=reg)
@@ -583,6 +609,7 @@ def validate_v2_dir(
         images=tables_out["images"],
         points3D=tables_out["points3D"],
         tracks=tables_out["tracks"],
+        sensors=tables_out.get("sensors", {}),
     )
     return validate_v2_model(
         m,

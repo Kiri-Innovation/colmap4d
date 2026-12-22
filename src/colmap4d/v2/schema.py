@@ -137,6 +137,53 @@ def _validate_rgb(rgb: Any, name: str) -> tuple[int, int, int]:
 
 
 @dataclass
+class SensorV2:
+    """Native ``colmap4d.v2`` physical sensor / camera-position identity record.
+
+    Represents physical sensor identity ONLY — NOT a COLMAP Rig, NOT intrinsics/extrinsics,
+    and does NOT imply rigidity, synchronization, or shared intrinsics across frames.
+    ``name`` is an optional display/source alias (may be duplicated; never a merge key).
+    """
+
+    sensor_id: int
+    name: str | None = None
+    extensions: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.sensor_id = check_uint32(self.sensor_id, "sensor.sensor_id")
+        if self.name is not None:
+            if not isinstance(self.name, str) or "\x00" in self.name or not self.name.strip():
+                raise ValueError(
+                    f"sensor {self.sensor_id}: name must be None or non-empty non-whitespace "
+                    f"UTF-8 string without NUL, got {self.name!r}"
+                )
+            if len(self.name.encode("utf-8")) > 0xFFFF:
+                raise ValueError(
+                    f"sensor {self.sensor_id}: name UTF-8 byte length exceeds uint16 max (65535)"
+                )
+        if not _is_trusted_decode():
+            self.extensions = active_field_registry().validate_extensions_dict(
+                "sensors", self.extensions
+            )
+
+    def revalidate(self, registry: FieldRegistry | None = None) -> None:
+        """Re-check all field invariants (catches post-construction in-place mutations)."""
+        reg = active_field_registry() if registry is None else registry
+        check_uint32(self.sensor_id, "sensor.sensor_id")
+        if self.name is not None:
+            if not isinstance(self.name, str) or "\x00" in self.name or not self.name.strip():
+                raise ValueError(
+                    f"sensor {self.sensor_id}: name must be None or non-empty non-whitespace "
+                    f"UTF-8 string without NUL, got {self.name!r}"
+                )
+            if len(self.name.encode("utf-8")) > 0xFFFF:
+                raise ValueError(
+                    f"sensor {self.sensor_id}: name UTF-8 byte length exceeds uint16 max (65535)"
+                )
+        reg.validate_extensions_dict("sensors", self.extensions)
+
+
+@dataclass
 class CameraV2:
     """Native ``colmap4d.v2`` camera record (parametric COLMAP model OR explicit ``ray_grid``)."""
 
@@ -283,6 +330,7 @@ class ImageV2:
     point_map_id: int | None = None
     ray_grid_id: str | None = None
     extensions: dict[str, Any] = field(default_factory=dict)
+    sensor_id: int | None = None
 
     def __post_init__(self) -> None:
         self.image_id = check_uint32(self.image_id, "image.image_id")
@@ -310,6 +358,8 @@ class ImageV2:
             )
         if self.ray_grid_id is not None:
             _validate_ray_grid_id(self.ray_grid_id)
+        if self.sensor_id is not None:
+            self.sensor_id = check_uint32(self.sensor_id, f"image[{self.image_id}].sensor_id")
         norm_p2d: list[Point2DV2] = []
         for idx, pt in enumerate(self.points2D):
             if not isinstance(pt, Point2DV2):
@@ -347,6 +397,8 @@ class ImageV2:
             check_uint32(self.point_map_id, f"image[{self.image_id}].point_map_id")
         if self.ray_grid_id is not None:
             _validate_ray_grid_id(self.ray_grid_id)
+        if self.sensor_id is not None:
+            check_uint32(self.sensor_id, f"image[{self.image_id}].sensor_id")
         if not isinstance(self.points2D, list):
             raise ValueError(f"image {self.image_id}: points2D must be a list")
         for idx, pt in enumerate(self.points2D):
@@ -528,10 +580,16 @@ class ManifestV2:
             self.meters_per_unit, "manifest.meters_per_unit"
         )
         required_tables = {"cameras", "images", "points3D", "tracks"}
-        if not isinstance(self.tables, dict) or set(self.tables.keys()) != required_tables:
+        optional_tables = {"sensors"}
+        if not isinstance(self.tables, dict):
+            raise ValueError(f"manifest.tables must be a dict, got {type(self.tables).__name__}")
+        table_keys = set(self.tables.keys())
+        missing_tables = required_tables - table_keys
+        unknown_tables = table_keys - (required_tables | optional_tables)
+        if missing_tables or unknown_tables:
             raise ValueError(
-                f"manifest.tables must define exactly {sorted(required_tables)}, "
-                f"got {self.tables!r}"
+                f"manifest.tables must define required {sorted(required_tables)} and optional "
+                f"{sorted(optional_tables)} only, got {self.tables!r}"
             )
         norm_tables: dict[str, str] = {}
         seen_paths: set[str] = set()

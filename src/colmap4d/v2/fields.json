@@ -23,6 +23,7 @@
         "description": "World-frame instantaneous 3D velocity (vx, vy, vz) in meters per second."
       }
     },
-    "tracks": {}
+    "tracks": {},
+    "sensors": {}
   }
 }

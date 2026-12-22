@@ -7,6 +7,7 @@ from pathlib import Path
 
 from colmap4d import sidecar
 from colmap4d.v2.binary import (
+    DEFAULT_SENSORS_TABLE_PATH,
     TABLE_MAGICS,
     TableRandomAccessReader,
     read_manifest,
@@ -24,6 +25,7 @@ from colmap4d.v2.schema import (
     ObservationRef,
     Point2DV2,
     Point3DV2,
+    SensorV2,
     TrackV2,
     check_optional_int64_ns,
     check_uint32,
@@ -55,6 +57,7 @@ class ModelV2:
     images: dict[int, ImageV2] = field(default_factory=dict)
     points3D: dict[int, Point3DV2] = field(default_factory=dict)
     tracks: dict[int, TrackV2] = field(default_factory=dict)
+    sensors: dict[int, SensorV2] = field(default_factory=dict)
 
     # ------------------------------------------------------------------ #
     # Time helpers (reusing COLMAP4D int64 ns & derived t0 rules)
@@ -103,6 +106,36 @@ class ModelV2:
         del self.cameras[cid]
 
     # ------------------------------------------------------------------ #
+    # Sensor (physical camera-position identity) mutations
+    # ------------------------------------------------------------------ #
+    def add_sensor(self, sensor: SensorV2, *, replace: bool = False) -> SensorV2:
+        """Insert ``sensor`` and register optional ``manifest.tables['sensors']`` on demand."""
+        if not isinstance(sensor, SensorV2):
+            raise TypeError(f"expected SensorV2, got {type(sensor).__name__}")
+        if not replace and sensor.sensor_id in self.sensors:
+            raise ValueError(f"sensor_id {sensor.sensor_id} already exists")
+        self.sensors[sensor.sensor_id] = sensor
+        if "sensors" not in self.manifest.tables:
+            self.manifest.tables["sensors"] = DEFAULT_SENSORS_TABLE_PATH
+            self.manifest.revalidate()
+        return sensor
+
+    def remove_sensor(self, sensor_id: int, *, detach_images: bool = False) -> None:
+        """Remove ``sensor_id``; requires ``detach_images=True`` if referenced by images."""
+        sid = check_uint32(sensor_id, "sensor_id")
+        if sid not in self.sensors:
+            raise KeyError(f"sensor_id {sid} not found")
+        using = [iid for iid, img in self.images.items() if img.sensor_id == sid]
+        if using and not detach_images:
+            raise ValueError(
+                f"cannot remove sensor_id {sid}: referenced by {len(using)} image(s); "
+                "pass detach_images=True to clear ImageV2.sensor_id"
+            )
+        for iid in using:
+            self.images[iid].sensor_id = None
+        del self.sensors[sid]
+
+    # ------------------------------------------------------------------ #
     # Image & Point2D <-> Point3D reciprocity mutations
     # ------------------------------------------------------------------ #
     def add_image(self, image: ImageV2, *, sync_observations: bool = True) -> ImageV2:
@@ -114,6 +147,10 @@ class ModelV2:
         if image.camera_id not in self.cameras:
             raise ValueError(
                 f"image {image.image_id} references missing camera_id {image.camera_id}"
+            )
+        if image.sensor_id is not None and image.sensor_id not in self.sensors:
+            raise ValueError(
+                f"image {image.image_id} references missing sensor_id {image.sensor_id}"
             )
         if sync_observations:
             for idx, p2d in enumerate(image.points2D):
@@ -518,17 +555,38 @@ def write_v2_model(
             errs = [str(p) for p in problems if p.severity == "ERROR"]
             raise ValueError(f"refusing to write invalid colmap4d.v2 model: {errs[:5]}")
 
+    manifest_to_write = model.manifest
+    if model.sensors and "sensors" not in manifest_to_write.tables:
+        tables = dict(manifest_to_write.tables)
+        tables["sensors"] = DEFAULT_SENSORS_TABLE_PATH
+        manifest_to_write = ManifestV2(
+            format=manifest_to_write.format,
+            format_version=manifest_to_write.format_version,
+            time_unit=manifest_to_write.time_unit,
+            clock_domain=manifest_to_write.clock_domain,
+            time_convention=manifest_to_write.time_convention,
+            length_unit=manifest_to_write.length_unit,
+            meters_per_unit=manifest_to_write.meters_per_unit,
+            tables=tables,
+            extra=dict(manifest_to_write.extra),
+        )
+
     table_data = {
         "cameras": model.cameras,
         "images": model.images,
         "points3D": model.points3D,
         "tracks": model.tracks,
     }
+    tables_to_write = ["cameras", "images", "points3D", "tracks"]
+    if "sensors" in manifest_to_write.tables:
+        table_data["sensors"] = model.sensors
+        tables_to_write.append("sensors")
+
     with staged_v2_directory(model_dir, overwrite=overwrite) as stage_dir:
-        for table in ("cameras", "images", "points3D", "tracks"):
-            tpath = resolve_table_path(stage_dir, model.manifest, table)
+        for table in tables_to_write:
+            tpath = resolve_table_path(stage_dir, manifest_to_write, table)
             write_table_file(tpath, table, table_data[table], registry=reg)
-        write_manifest(stage_dir, model.manifest)
+        write_manifest(stage_dir, manifest_to_write)
     return Path(model_dir)
 
 
@@ -554,6 +612,11 @@ def read_v2_model(
         resolve_table_path(d, manifest, "points3D"), "points3D", registry=reg
     )
     _, tracks = read_table_file(resolve_table_path(d, manifest, "tracks"), "tracks", registry=reg)
+    sensors = {}
+    if "sensors" in manifest.tables:
+        _, sensors = read_table_file(
+            resolve_table_path(d, manifest, "sensors"), "sensors", registry=reg
+        )
 
     m = ModelV2(
         manifest=manifest,
@@ -561,6 +624,7 @@ def read_v2_model(
         images=images,
         points3D=points3d,
         tracks=tracks,
+        sensors=sensors,
     )
     if validate:
         problems = validate_v2_model(m, registry=reg)
@@ -580,6 +644,8 @@ def open_v2_table(
     if table not in TABLE_MAGICS:
         raise ValueError(f"unknown v2 table {table!r}")
     manifest = read_manifest(model_dir)
+    if table not in manifest.tables:
+        raise KeyError(f"{model_dir}: manifest.tables does not declare optional table {table!r}")
     tpath = resolve_table_path(model_dir, manifest, table)
     return TableRandomAccessReader(tpath, table, registry=registry)
 

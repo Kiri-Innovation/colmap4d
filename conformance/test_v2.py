@@ -14,10 +14,12 @@ from pathlib import Path
 import pytest
 
 import colmap4d
-from colmap4d import point_map, ray_depth, v2, validate
+from colmap4d import point_map, preview, ray_depth, v2, validate
 from colmap4d.v2 import (
+    DEFAULT_SENSORS_TABLE_PATH,
     FORMAT_NAME,
     FORMAT_VERSION,
+    TABLE_MAGICS,
     CameraV2,
     ExtensionTypeMismatchError,
     FieldRegistry,
@@ -30,6 +32,7 @@ from colmap4d.v2 import (
     ObservationRef,
     Point2DV2,
     Point3DV2,
+    SensorV2,
     TrackV2,
     UnregisteredFieldError,
     crop_v2_dir,
@@ -109,12 +112,13 @@ def _simple_model(
 # --------------------------------------------------------------------------- #
 def test_version_and_builtin_registry():
     root = Path(__file__).parent.parent
-    assert colmap4d.__version__ == "2.0.0.dev0"
-    assert 'version = "2.0.0.dev0"' in (root / "pyproject.toml").read_text(encoding="utf-8")
-    assert "version: 2.0.0.dev0" in (root / "CITATION.cff").read_text(encoding="utf-8")
+    assert colmap4d.__version__ == "2.0.0.dev1"
+    assert 'version = "2.0.0.dev1"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert "version: 2.0.0.dev1" in (root / "CITATION.cff").read_text(encoding="utf-8")
     reg = load_field_registry()
     img_fields = reg.table_fields("images")
     p3d_fields = reg.table_fields("points3D")
+    assert reg.table_fields("sensors") == {}
     assert img_fields["source_observation_id"].type_name == "string"
     assert img_fields["dynamic_mask_path"].type_name == "string"
     assert img_fields["dynamic_mask_path"].path_kind == "relative_posix"
@@ -1940,3 +1944,395 @@ def test_real_v4_ray_grid_point_map_import_crop_renumber_merge_strip(tmp_path):
 
     # 6. Prove real source v4 artifact is 100% untouched
     assert _dir_sig(REAL_V4_RAY_DIR) == sig_before
+
+
+# --------------------------------------------------------------------------- #
+# 11. Optional 5th native standard table: SensorV2 (sensors.bin, C4V2SEN\x00)
+# --------------------------------------------------------------------------- #
+def test_sensors_zoom_shared_camera_unknown_zero_id_random_access_and_preview(tmp_path):
+    """Verify zooming multi-intrinsics on 1 sensor, shared camera across 2 sensors,
+    unknown sensor (None), non-contiguous IDs including 0, binary framing, random access,
+    custom sensor extensions, and preview compatibility."""
+    m = ModelV2(
+        manifest=ManifestV2(
+            clock_domain="utc_ntp",
+            time_convention="mid_exposure",
+            length_unit="meter",
+            meters_per_unit=1.0,
+        )
+    )
+    assert "sensors" not in m.manifest.tables
+
+    # Non-contiguous sensor IDs including 0, None name, and duplicate alias names
+    m.add_sensor(SensorV2(sensor_id=0, name=None))
+    assert m.manifest.tables["sensors"] == DEFAULT_SENSORS_TABLE_PATH
+    m.add_sensor(SensorV2(sensor_id=7, name="rig_left"))
+    m.add_sensor(SensorV2(sensor_id=42, name="rig_left"))  # duplicate alias allowed
+
+    # Per-frame zooming cameras (100, 101) + ray_grid camera (102) + shared camera (200)
+    m.add_camera(CameraV2(100, 640, 480, "parametric", "PINHOLE", (500.0, 500.0, 320.0, 240.0)))
+    m.add_camera(CameraV2(101, 640, 480, "parametric", "PINHOLE", (850.0, 850.0, 320.0, 240.0)))
+    m.add_camera(CameraV2(102, 640, 480, "ray_grid", ray_grid_id="rg_zoom_2"))
+    m.add_camera(CameraV2(200, 640, 480, "parametric", "PINHOLE", (600.0, 600.0, 320.0, 240.0)))
+
+    # Sensor 0 zooms across 3 distinct cameras (100, 101, 102)
+    m.add_image(
+        ImageV2(
+            1,
+            100,
+            "s0/f0.jpg",
+            True,
+            (1.0, 0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            time_ns=0,
+            points2D=[Point2DV2(10.5, 20.5)],
+            sensor_id=0,
+        )
+    )
+    m.add_image(
+        ImageV2(
+            2,
+            101,
+            "s0/f1.jpg",
+            True,
+            (1.0, 0.0, 0.0, 0.0),
+            (0.1, 0.0, 0.0),
+            time_ns=33_333_333,
+            sensor_id=0,
+        )
+    )
+    m.add_image(
+        ImageV2(
+            3,
+            102,
+            "s0/f2.jpg",
+            registered=False,
+            time_ns=66_666_666,
+            ray_grid_id="rg_zoom_2",
+            sensor_id=0,
+        )
+    )
+    # Different physical sensors (7 and 42) sharing the exact same camera_id=200
+    m.add_image(
+        ImageV2(
+            4,
+            200,
+            "s7/f0.jpg",
+            True,
+            (1.0, 0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            time_ns=0,
+            sensor_id=7,
+        )
+    )
+    m.add_image(
+        ImageV2(
+            5,
+            200,
+            "s42/f0.jpg",
+            True,
+            (1.0, 0.0, 0.0, 0.0),
+            (2.0, 0.0, 0.0),
+            time_ns=0,
+            sensor_id=42,
+        )
+    )
+    # Unknown physical sensor (sensor_id=None) alongside known sensors
+    m.add_image(
+        ImageV2(
+            6,
+            200,
+            "unknown/f0.jpg",
+            True,
+            (1.0, 0.0, 0.0, 0.0),
+            (3.0, 0.0, 0.0),
+            time_ns=0,
+            extensions={"source_observation_id": "cam_unknown@0"},
+            sensor_id=None,
+        )
+    )
+
+    out = tmp_path / "five_table_sensors"
+    write_v2_model(out, m)
+    assert validate_v2_dir(out) == []
+
+    # Verify exact binary header magic C4V2SEN\x00 and record count
+    sen_hdr = read_table_header(out / "sensors.bin", "sensors")
+    assert sen_hdr.magic == b"C4V2SEN\x00" == TABLE_MAGICS["sensors"]
+    assert sen_hdr.record_count == 3
+
+    # Verify images.bin 0x20 flag & exact wire layout (sensor_id after ray_grid_id, before p2d)
+    raw_img = (out / "images.bin").read_bytes()
+    img_hdr = read_table_header(out / "images.bin", "images")
+    img_recs: dict[int, bytes] = {}
+    for i in range(img_hdr.record_count):
+        rid, off, length = _INDEX_ENTRY.unpack_from(
+            raw_img, img_hdr.index_offset + i * _INDEX_ENTRY.size
+        )
+        img_recs[rid] = raw_img[off : off + length]
+    # Image 3 has ray_grid_id="rg_zoom_2" + sensor_id=0 + 0 points2D
+    flags_3 = struct.unpack_from("<IIBBH", img_recs[3], 0)[2]
+    assert flags_3 & 0x10  # has_ray_grid
+    assert flags_3 & 0x20  # has_sensor (even though sensor_id == 0!)
+    # Image 6 has sensor_id=None -> 0x20 flag MUST be clear
+    flags_6 = struct.unpack_from("<IIBBH", img_recs[6], 0)[2]
+    assert (flags_6 & 0x20) == 0
+
+    # Roundtrip + O(log N) random access on sensors.bin
+    loaded = read_v2_model(out)
+    assert sorted(loaded.sensors) == [0, 7, 42]
+    assert loaded.sensors[0].name is None
+    assert loaded.sensors[7].name == "rig_left"
+    assert loaded.sensors[42].name == "rig_left"
+    assert loaded.images[1].sensor_id == 0
+    assert loaded.images[2].sensor_id == 0
+    assert loaded.images[3].sensor_id == 0
+    assert loaded.images[4].sensor_id == 7
+    assert loaded.images[5].sensor_id == 42
+    assert loaded.images[6].sensor_id is None
+
+    with open_v2_table(out, "sensors") as srdr:
+        assert len(srdr) == 3
+        assert srdr.read_ids() == [0, 7, 42]
+        assert srdr.get(0) == SensorV2(0, None)
+        assert srdr.get(42) == SensorV2(42, "rig_left")
+        assert srdr.get(99) is None
+        assert srdr.contains(7)
+        assert not srdr.contains(99)
+
+    # Low-cost preview check: preview reads 5-table v2 model with sensors cleanly
+    pinfo = preview.inspect_components(out)
+    assert pinfo.format == "colmap4d.v2"
+    assert pinfo.images_count == 6
+    cpage = preview.read_camera_page(out)
+    assert cpage.total == 6
+    assert len(cpage.images) == 5  # 5 posed + 1 unposed
+    pfiles = preview.preview_files(out, part="cameras")
+    assert pfiles.total == 6
+
+    # Custom extension on sensors table roundtrips with custom registry and skips on default
+    base = load_field_registry()
+    tables = {
+        t: base.table_fields(t) for t in ("cameras", "images", "points3D", "tracks", "sensors")
+    }
+    tables["sensors"]["mount_slot"] = FieldSpec("sensors", "mount_slot", "string")
+    custom_reg = FieldRegistry(tables)
+    with use_field_registry(custom_reg):
+        mc = ModelV2()
+        mc.add_sensor(SensorV2(0, "s0", extensions={"mount_slot": "bay_A"}))
+    out_ext = tmp_path / "sensors_custom_ext"
+    write_v2_model(out_ext, mc, registry=custom_reg)
+    assert read_v2_model(out_ext, registry=custom_reg).sensors[0].extensions == {
+        "mount_slot": "bay_A"
+    }
+    assert read_v2_model(out_ext).sensors[0].extensions == {}
+
+
+def test_sensors_validation_bad_names_dangling_truncation_and_legacy_four_table(tmp_path):
+    # Invalid SensorV2 names rejected
+    for bad_name in ("", "   ", "\t\n", "cam\x000", 123):
+        with pytest.raises(ValueError):
+            SensorV2(0, name=bad_name)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        SensorV2(-1)
+    with pytest.raises(ValueError):
+        SensorV2(True)  # type: ignore[arg-type]
+
+    # Four-table v2 model (no sensors declared): no sensors.bin written, reads with None (no guess)
+    m4 = _timed_model()
+    m4.images[101].extensions["source_observation_id"] = "cam01@0"
+    d4 = tmp_path / "legacy_4table"
+    write_v2_model(d4, m4)
+    assert not (d4 / "sensors.bin").exists()
+    raw_m4 = json.loads((d4 / "manifest.json").read_text(encoding="utf-8"))
+    assert "sensors" not in raw_m4["tables"]
+    loaded4 = read_v2_model(d4)
+    assert loaded4.sensors == {}
+    assert loaded4.images[101].sensor_id is None
+    with pytest.raises(KeyError):
+        open_v2_table(d4, "sensors")
+
+    # remove_sensor guards active image references unless detach_images=True
+    m5 = _timed_model()
+    m5.add_sensor(SensorV2(0, "camA"))
+    m5.images[101].sensor_id = 0
+    with pytest.raises(ValueError, match="referenced by 1 image"):
+        m5.remove_sensor(0)
+    m5.remove_sensor(0, detach_images=True)
+    assert m5.sensors == {}
+    assert m5.images[101].sensor_id is None
+
+    # Dangling ImageV2.sensor_id caught by add_image and validate_v2_model
+    with pytest.raises(ValueError, match="missing sensor_id"):
+        m5.add_image(
+            ImageV2(102, 10, "x.jpg", True, (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), sensor_id=99)
+        )
+    m5.images[101].sensor_id = 99
+    assert "v2.image_missing_sensor" in {p.code for p in validate_v2_model(m5)}
+
+    # Declared manifest.tables['sensors'] missing file or truncated/corrupt -> v2.sensors_invalid
+    m_ok = _timed_model()
+    m_ok.add_sensor(SensorV2(5, "camB"))
+    m_ok.images[101].sensor_id = 5
+    d_ok = tmp_path / "bad_sensors_file"
+    write_v2_model(d_ok, m_ok)
+
+    # 1) Missing sensors.bin when declared
+    d_miss = tmp_path / "missing_sensors_bin"
+    shutil.copytree(d_ok, d_miss)
+    (d_miss / "sensors.bin").unlink()
+    assert "v2.sensors_invalid" in {p.code for p in validate_v2_dir(d_miss)}
+    with pytest.raises(FileNotFoundError):
+        read_v2_model(d_miss)
+
+    # 2) Truncated sensors.bin
+    d_trunc = tmp_path / "trunc_sensors_bin"
+    shutil.copytree(d_ok, d_trunc)
+    orig = (d_trunc / "sensors.bin").read_bytes()
+    (d_trunc / "sensors.bin").write_bytes(orig[:-3])
+    assert "v2.sensors_invalid" in {p.code for p in validate_v2_dir(d_trunc)}
+
+    # 3) Wrong magic in sensors.bin
+    d_magic = tmp_path / "magic_sensors_bin"
+    shutil.copytree(d_ok, d_magic)
+    (d_magic / "sensors.bin").write_bytes(b"C4V2CAM\x00" + orig[8:])
+    assert "v2.sensors_invalid" in {p.code for p in validate_v2_dir(d_magic)}
+
+    # 4) Whitespace-only name tampered into sensors.bin payload
+    d_ws = tmp_path / "ws_sensors_bin"
+    shutil.copytree(d_ok, d_ws)
+    tampered = bytearray(orig)
+    idx_name = tampered.index(b"camB")
+    tampered[idx_name : idx_name + 4] = b"    "
+    (d_ws / "sensors.bin").write_bytes(bytes(tampered))
+    assert "v2.sensors_invalid" in {p.code for p in validate_v2_dir(d_ws)}
+
+
+def test_sensors_renumber_crop_merge_and_strip_point_maps(tmp_path):
+    np = pytest.importorskip("numpy")
+
+    def _make_seg_with_sensors(out_dir: Path, *, t_off: int) -> None:
+        m = ModelV2(
+            manifest=ManifestV2(
+                clock_domain="utc_ntp",
+                time_convention="mid_exposure",
+                length_unit="meter",
+                meters_per_unit=1.0,
+            )
+        )
+        m.add_sensor(SensorV2(0, "shared_alias"))
+        m.add_sensor(SensorV2(5, "unused_sensor"))
+        m.add_camera(CameraV2(10, 8, 6, "parametric", "PINHOLE", (8.0, 8.0, 4.0, 3.0)))
+        m.add_camera(CameraV2(11, 8, 6, "parametric", "PINHOLE", (12.0, 12.0, 4.0, 3.0)))
+        m.add_image(
+            ImageV2(
+                100,
+                10,
+                "f0.jpg",
+                True,
+                (1.0, 0.0, 0.0, 0.0),
+                (0.0, 0.0, 0.0),
+                time_ns=t_off,
+                point_map_id=100,
+                sensor_id=0,
+            )
+        )
+        m.add_image(
+            ImageV2(
+                101,
+                11,
+                "f1.jpg",
+                True,
+                (1.0, 0.0, 0.0, 0.0),
+                (0.1, 0.0, 0.0),
+                time_ns=t_off + 10_000_000,
+                sensor_id=0,
+            )
+        )
+        m.add_image(
+            ImageV2(
+                102,
+                11,
+                "f2.jpg",
+                True,
+                (1.0, 0.0, 0.0, 0.0),
+                (0.2, 0.0, 0.0),
+                time_ns=t_off + 20_000_000,
+                sensor_id=None,
+            )
+        )
+        write_v2_model(out_dir, m)
+        point_map.write_unified_point_map(
+            out_dir,
+            image_id=100,
+            camera_id=10,
+            pixel_domain=ray_depth.PixelDomain.identity(8, 6),
+            fields=("X", "Y", "Z"),
+            xyz=np.ones((6, 8, 3), dtype=np.float32),
+            meters_per_unit=1.0,
+            length_unit="meter",
+            time_source="inherit_image",
+        )
+
+    s1 = tmp_path / "seg1"
+    s2 = tmp_path / "seg2"
+    _make_seg_with_sensors(s1, t_off=0)
+    _make_seg_with_sensors(s2, t_off=100_000_000)
+
+    # 1. Merge: cross-source sensors stay independent (NO auto-merge by ID or alias name!)
+    with pytest.raises(ValueError, match="sensor=True"):
+        # Make cameras/images disjoint so only sensor_id collides under preserve
+        m_a = read_v2_model(s1)
+        m_b, _ = renumber_v2_model(read_v2_model(s2), camera_offset=100, image_offset=100)
+        merge_v2_models([m_a, m_b], id_conflict="preserve")
+
+    merged_dir = tmp_path / "merged"
+    _, remaps = merge_v2_dirs([s1, s2], merged_dir, id_conflict="offset")
+    assert validate_v2_dir(merged_dir, check_optional_sidecars=True) == []
+    m_merged = read_v2_model(merged_dir)
+    # 2 sensors per segment -> 4 distinct sensors (same alias "shared_alias" NOT merged!)
+    assert len(m_merged.sensors) == 4
+    s2_sen0 = remaps[1].sensors[0]
+    assert s2_sen0 != 0
+    assert m_merged.sensors[0].name == "shared_alias"
+    assert m_merged.sensors[s2_sen0].name == "shared_alias"
+    assert m_merged.images[100].sensor_id == 0
+    assert m_merged.images[remaps[1].images[100]].sensor_id == s2_sen0
+    assert m_merged.images[remaps[1].images[102]].sensor_id is None
+
+    # 2. Renumber (explicit sensor_id_map & compact)
+    renum_dir = tmp_path / "renum"
+    _, rmap = renumber_v2_dir(s1, renum_dir, sensor_id_map={0: 70, 5: 75})
+    assert validate_v2_dir(renum_dir, check_optional_sidecars=True) == []
+    m_renum = read_v2_model(renum_dir)
+    assert rmap.sensors == {0: 70, 5: 75}
+    assert sorted(m_renum.sensors) == [70, 75]
+    assert m_renum.images[100].sensor_id == 70
+    assert m_renum.images[102].sensor_id is None
+
+    # 3. Crop: drop_unused_sensors=False keeps sensor 5; drop_unused_sensors=True drops it
+    crop_keep = tmp_path / "crop_keep"
+    crop_v2_dir(s1, crop_keep, image_ids=[100], drop_unused_sensors=False)
+    assert sorted(read_v2_model(crop_keep).sensors) == [0, 5]
+
+    crop_drop = tmp_path / "crop_drop"
+    crop_v2_dir(s1, crop_drop, image_ids=[100], drop_unused_sensors=True)
+    assert validate_v2_dir(crop_drop, check_optional_sidecars=True) == []
+    assert sorted(read_v2_model(crop_drop).sensors) == [0]
+
+    # Cropping to only sensor_id=None image with drop_unused_sensors=True omits sensors.bin
+    crop_none = tmp_path / "crop_none"
+    crop_v2_dir(s1, crop_none, image_ids=[102], drop_unused_sensors=True)
+    assert not (crop_none / "sensors.bin").exists()
+    assert validate_v2_dir(crop_none, check_optional_sidecars=True) == []
+
+    # 4. strip_point_maps preserves sensors.bin and ImageV2.sensor_id
+    stripped = tmp_path / "stripped"
+    strip_point_maps(s1, stripped)
+    assert not (stripped / "point_maps.json").exists()
+    assert (stripped / "sensors.bin").is_file()
+    assert validate_v2_dir(stripped, check_optional_sidecars=True) == []
+    m_str = read_v2_model(stripped)
+    assert sorted(m_str.sensors) == [0, 5]
+    assert m_str.images[100].sensor_id == 0
+    assert m_str.images[102].sensor_id is None

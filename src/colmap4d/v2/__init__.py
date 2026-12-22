@@ -9,6 +9,7 @@ v1/COLMAP import require the Python standard library only.
 from __future__ import annotations
 
 from colmap4d.v2.binary import (
+    DEFAULT_SENSORS_TABLE_PATH,
     MANIFEST_JSON,
     TABLE_MAGICS,
     FileExtensionColumn,
@@ -72,6 +73,7 @@ from colmap4d.v2.schema import (
     ObservationRef,
     Point2DV2,
     Point3DV2,
+    SensorV2,
     TrackV2,
 )
 from colmap4d.v2.validate import (
@@ -82,6 +84,7 @@ from colmap4d.v2.validate import (
 __all__ = [
     "CAMERA_INTRINSICS_KINDS",
     "DEFAULT_LENGTH_UNIT",
+    "DEFAULT_SENSORS_TABLE_PATH",
     "FORMAT_NAME",
     "FORMAT_VERSION",
     "INVALID_POINT3D_ID",
@@ -106,6 +109,7 @@ __all__ = [
     "ObservationRef",
     "Point2DV2",
     "Point3DV2",
+    "SensorV2",
     "TableFileHeader",
     "TableRandomAccessReader",
     "TrackV2",

@@ -245,7 +245,7 @@ def test_zero_dependency_core_works_without_numpy(tmp_path, monkeypatch):
     )
 
     monkeypatch.setitem(sys.modules, "numpy", None)
-    assert colmap4d.__version__ == "2.0.0.dev0"
+    assert colmap4d.__version__ == "2.0.0.dev1"
     assert opencv_to_colmap_xy(2.0, 3.0) == (2.5, 3.5)
     assert colmap_to_opencv_xy(2.5, 3.5) == (2.0, 3.0)
 
