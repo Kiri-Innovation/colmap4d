@@ -8,6 +8,12 @@ README "Versioning" section). Each entry is tagged by category:
 
 ## v2.0-draft — native 4D sparse model (`colmap4d.v2`, experimental draft)
 
+- **[normative change]** Added an optional native `sensors.bin` table and nullable core
+  `Image.sensor_id` (image flag `0x20`) to the [v2 draft](colmap4d-v2.0-draft.md).
+  Physical camera identity is independent of calibration and distinct from COLMAP rig sensors.
+  Existing four-table v2 models retain unknown identities. Readers of the earlier draft need
+  an update to consume sensor-bearing models. Frozen v1.0 and its goldens are unchanged.
+
 - **[normative change]** Added independent **`colmap4d.v2`** format draft in
   [`spec/colmap4d-v2.0-draft.md`](colmap4d-v2.0-draft.md): `manifest.json` + self-describing
   random-access binary tables (`cameras.bin`, `images.bin`, `points3D.bin`, `tracks.bin`) with
