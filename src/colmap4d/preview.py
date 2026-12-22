@@ -1,4 +1,4 @@
-"""Bounded, read-only access to COLMAP/colmap4d components.
+"""Bounded, read-only access to COLMAP/colmap4d components (v2 canonical + legacy v1).
 
 No HTTP, viewer, platform, NumPy or pycolmap dependency. Preview records are
 ordered by source row, not ID. Observations and tracks are deliberately omitted.
@@ -13,14 +13,31 @@ import random
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Iterator, Literal
 
-from colmap4d.colmap_io import Camera, Image, Point3D, read_cameras_bin, read_cameras_txt
+from colmap4d.colmap_io import (
+    _MODEL_NAME_TO_ID,
+    Camera,
+    Image,
+    Point3D,
+    read_cameras_bin,
+    read_cameras_txt,
+)
+from colmap4d.v2.binary import (
+    TableRandomAccessReader,
+    is_v2_model_dir,
+    read_manifest,
+    read_table_file,
+    read_table_header,
+    resolve_table_path,
+)
 
 _U64 = struct.Struct("<Q")
+_CAMERA_HEAD = struct.Struct("<IIQQ")
 _IMAGE = struct.Struct("<IdddddddI")
 _POINT = struct.Struct("<QdddBBBdQ")
 _MAX_SMALL = 16 * 1024 * 1024
+_V2_MAGICS = (b"C4V2CAM\x00", b"C4V2IMG\x00", b"C4V2P3D\x00", b"C4V2TRK\x00")
 
 
 @dataclass
@@ -34,6 +51,16 @@ class ComponentSizes:
     points_geometry_bytes: int
     points_time_bytes: int
     image_size_error: str | None = None
+    format: str = "colmap4d.v1_legacy"
+    format_version: int = 1
+    cameras_count: int | None = None
+    images_count: int | None = None
+    posed_image_count: int | None = None
+    unposed_image_count: int | None = None
+    points3d_count: int | None = None
+    tracks_count: int | None = None
+    clock_domain: str | None = None
+    pi4_stage: str | None = None
 
 
 @dataclass
@@ -74,7 +101,44 @@ class PreviewFiles:
     next_offset: int | None
 
 
+def _v2_root(path: str | Path) -> Path | None:
+    """Return the ``colmap4d.v2`` model directory if ``path`` points to one (or its legacy sparse/0 alias)."""
+    root = Path(path)
+    if is_v2_model_dir(root):
+        return root
+    if not root.exists():
+        if root.name == "0" and root.parent.name == "sparse" and is_v2_model_dir(root.parent.parent):
+            return root.parent.parent
+        if root.name == "sparse" and is_v2_model_dir(root.parent):
+            return root.parent
+    return None
+
+
+def is_v2_preview_dir(path: str | Path) -> bool:
+    """Public helper for adapters to check whether ``path`` resolves to ``colmap4d.v2``."""
+    return _v2_root(path) is not None
+
+
+def _assert_not_v2_table(path: Path) -> None:
+    """Guard v1 binary parsers from silently misreading a ``colmap4d.v2`` binary table."""
+    if path.suffix != ".bin":
+        return
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(8)
+    except OSError:
+        return
+    if head in _V2_MAGICS:
+        raise ValueError(
+            f"{path} is a colmap4d.v2 binary table (magic {head!r}), not a legacy v1 COLMAP table; "
+            "ensure manifest.json is present in the v2 model root"
+        )
+
+
 def _directory(path: str | Path) -> Path:
+    v2 = _v2_root(path)
+    if v2 is not None:
+        return v2
     root = Path(path)
     for candidate in (root / "sparse" / "0", root / "sparse", root):
         if any(
@@ -96,12 +160,113 @@ def _table(root: Path, stem: str, *, optional: bool = False) -> Path | None:
     raise FileNotFoundError(f"Missing {stem} in {root}")
 
 
+def _v2_pi4_stage(manifest_extra: dict[str, Any]) -> str | None:
+    stage = manifest_extra.get("pi4_stage")
+    if isinstance(stage, str) and stage:
+        return stage
+    if isinstance(manifest_extra.get("pi4_segment_stitch"), dict):
+        return "stage3_segment_stitch"
+    if isinstance(manifest_extra.get("pi4_segment_track"), dict):
+        return "stage2_segment_track"
+    if isinstance(manifest_extra.get("pi4_window_segment"), dict):
+        return "stage1_window_segment"
+    return None
+
+
+def _v2_camera_to_wire(cam: Any) -> Camera:
+    """Convert ``CameraV2`` to a standard COLMAP ``Camera`` for 3D wireframe display.
+
+    Parametric models are preserved verbatim. Pure ``ray_grid`` cameras synthesize
+    a PINHOLE display frustum proxy ONLY for viewer wireframe rendering (actual
+    ``point_map`` unprojection uses the true ``ray_grid``).
+    """
+    if getattr(cam, "intrinsics_kind", "parametric") == "parametric":
+        return Camera(
+            cam.camera_id,
+            cam.model,
+            int(cam.width),
+            int(cam.height),
+            list(cam.params),
+        )
+    w = int(cam.width)
+    h = int(cam.height)
+    f = float(max(w, h)) * 0.85
+    return Camera(cam.camera_id, "PINHOLE", w, h, [f, f, w * 0.5, h * 0.5])
+
+
+def _encode_cameras_bin(cameras: dict[int, Camera]) -> bytes:
+    parts = [_U64.pack(len(cameras))]
+    for cid in sorted(cameras):
+        cam = cameras[cid]
+        model_id = _MODEL_NAME_TO_ID[cam.model]
+        parts.append(_CAMERA_HEAD.pack(cam.id, model_id, cam.width, cam.height))
+        if cam.params:
+            parts.append(struct.pack(f"<{len(cam.params)}d", *cam.params))
+    return b"".join(parts)
+
+
+def _stat_pixels_dir(pixels: Path) -> tuple[int | None, str | None]:
+    pixel_bytes = 0
+    try:
+        if pixels.is_symlink():
+            raise ValueError("Pixel directory contains a symlink")
+        if pixels.exists():
+            for child in pixels.rglob("*"):
+                if child.is_symlink():
+                    raise ValueError("Pixel directory contains a symlink")
+                if child.is_file():
+                    pixel_bytes += child.stat().st_size
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
+    return pixel_bytes, None
+
+
 def inspect_components(path: str | Path) -> ComponentSizes:
     """Stat component tables and every pixel file, without parsing table bodies.
 
-    ``path`` can be a bundle root, sparse directory, or split component root.
-    Pixel symlinks/IO errors yield an unknown size rather than an underestimate.
+    ``path`` can be a ``colmap4d.v2`` model root, legacy bundle root, sparse
+    directory, or split component root. Pixel symlinks/IO errors yield an
+    unknown size rather than an underestimate.
     """
+    v2 = _v2_root(path)
+    if v2 is not None:
+        manifest = read_manifest(v2)
+        files: dict[str, int] = {}
+        mpath = v2 / "manifest.json"
+        if mpath.is_file():
+            files["manifest.json"] = mpath.stat().st_size
+        counts: dict[str, int] = {}
+        for table_name in ("cameras", "images", "points3D", "tracks"):
+            tpath = resolve_table_path(v2, manifest, table_name)
+            if tpath.is_file():
+                hdr = read_table_header(tpath, table_name)
+                files[tpath.name] = hdr.file_size
+                counts[table_name] = hdr.record_count
+        cameras_bytes = sum(
+            n for name, n in files.items() if name in ("manifest.json", "cameras.bin", "images.bin")
+        )
+        geometry_bytes = files.get("points3D.bin", 0)
+        point_times_bytes = 0
+        points_bytes = geometry_bytes
+        pixel_bytes, pixel_err = _stat_pixels_dir(v2 / "images")
+        return ComponentSizes(
+            files=files,
+            cameras_bytes=cameras_bytes,
+            points_bytes=points_bytes,
+            images_bytes=pixel_bytes,
+            points_geometry_bytes=geometry_bytes,
+            points_time_bytes=point_times_bytes,
+            image_size_error=pixel_err,
+            format="colmap4d.v2",
+            format_version=2,
+            cameras_count=counts.get("cameras", 0),
+            images_count=counts.get("images", 0),
+            points3d_count=counts.get("points3D", 0),
+            tracks_count=counts.get("tracks", 0),
+            clock_domain=manifest.clock_domain,
+            pi4_stage=_v2_pi4_stage(manifest.extra),
+        )
+
     root = Path(path)
     sparse = _directory(root)
     files = {}
@@ -121,19 +286,18 @@ def inspect_components(path: str | Path) -> ComponentSizes:
         pixels = root.parent.parent / "images"
     elif not pixels.exists() and root.name == "sparse":
         pixels = root.parent / "images"
-    pixel_bytes = 0
-    try:
-        if pixels.is_symlink():
-            raise ValueError("Pixel directory contains a symlink")
-        if pixels.exists():
-            for child in pixels.rglob("*"):
-                if child.is_symlink():
-                    raise ValueError("Pixel directory contains a symlink")
-                if child.is_file():
-                    pixel_bytes += child.stat().st_size
-    except (OSError, ValueError) as exc:
-        return ComponentSizes(files, cameras, points, None, geometry, point_times, str(exc))
-    return ComponentSizes(files, cameras, points, pixel_bytes, geometry, point_times)
+    pixel_bytes, pixel_err = _stat_pixels_dir(pixels)
+    return ComponentSizes(
+        files,
+        cameras,
+        points,
+        pixel_bytes,
+        geometry,
+        point_times,
+        pixel_err,
+        format="colmap4d.v1_legacy",
+        format_version=1,
+    )
 
 
 def _read(stream, n: int) -> bytes:
@@ -144,6 +308,7 @@ def _read(stream, n: int) -> bytes:
 
 
 def _image_headers(path: Path):
+    _assert_not_v2_table(path)
     if path.suffix == ".txt":
         with path.open(encoding="utf-8") as stream:
             pose = True
@@ -245,15 +410,114 @@ def _bounds(offset: int, limit: int) -> None:
         raise ValueError("offset must be a nonnegative integer and limit a positive integer")
 
 
+def _read_v2_camera_page(v2_root: Path, *, offset: int, limit: int) -> CameraPage:
+    manifest = read_manifest(v2_root)
+    cam_path = resolve_table_path(v2_root, manifest, "cameras")
+    if cam_path.stat().st_size > _MAX_SMALL:
+        raise ValueError("Camera table exceeds preview budget")
+    _, cams_v2 = read_table_file(cam_path, "cameras")
+    cameras = {cid: _v2_camera_to_wire(cam) for cid, cam in cams_v2.items()}
+
+    img_path = resolve_table_path(v2_root, manifest, "images")
+    p3d_hdr = read_table_header(resolve_table_path(v2_root, manifest, "points3D"), "points3D")
+    trk_hdr = read_table_header(resolve_table_path(v2_root, manifest, "tracks"), "tracks")
+
+    images: dict[int, Image] = {}
+    times: dict[int, int] = {}
+    unposed_entries: list[dict[str, Any]] = []
+    posed_count = 0
+    unposed_count = 0
+
+    with TableRandomAccessReader(img_path, "images") as reader:
+        total = len(reader)
+        stop = min(total, offset + limit)
+        retained_bytes = 8
+        for row in range(offset, stop):
+            im_v2 = reader.get_at(row)
+            retained_bytes += 73 + len(im_v2.name.encode("utf-8"))
+            if retained_bytes > _MAX_SMALL:
+                raise ValueError("Camera page exceeds preview byte budget; request a smaller page")
+            if im_v2.has_pose and im_v2.qvec is not None and im_v2.tvec is not None:
+                posed_count += 1
+                images[im_v2.image_id] = Image(
+                    im_v2.image_id,
+                    im_v2.name,
+                    im_v2.camera_id,
+                    list(im_v2.qvec),
+                    list(im_v2.tvec),
+                    None,
+                    None,
+                )
+                if im_v2.time_ns is not None:
+                    times[im_v2.image_id] = im_v2.time_ns
+            else:
+                unposed_count += 1
+                unposed_entries.append(
+                    {
+                        "id": int(im_v2.image_id),
+                        "camera_id": int(im_v2.camera_id),
+                        "name": im_v2.name,
+                        "time_ns": im_v2.time_ns,
+                    }
+                )
+
+    unposed_entries.sort(key=lambda e: (e["time_ns"] is None, e["time_ns"] or 0, e["id"]))
+    all_times = list(times.values()) + [
+        e["time_ns"] for e in unposed_entries if e["time_ns"] is not None
+    ]
+    time_range_ns = [min(all_times), max(all_times)] if all_times else None
+    pi4_stage = _v2_pi4_stage(manifest.extra)
+
+    meta: dict[str, Any] = {
+        "format": "colmap4d.v2",
+        "format_version": 2,
+        "time_unit": "ns",
+        "clock_domain": manifest.clock_domain,
+        "time_convention": manifest.time_convention,
+        "length_unit": manifest.length_unit,
+        "has_poses": posed_count > 0,
+        "posed_image_count": posed_count,
+        "unposed_image_count": unposed_count,
+        "points3d_count": p3d_hdr.record_count,
+        "tracks_count": trk_hdr.record_count,
+        "pi4_stage": pi4_stage,
+        "time_range_ns": time_range_ns,
+    }
+    if unposed_entries:
+        meta["unposed_images"] = unposed_entries
+    seg_meta = manifest.extra.get("pi4_window_segment")
+    if isinstance(seg_meta, dict):
+        meta["segment_info"] = {
+            k: seg_meta[k]
+            for k in ("segment_index", "segment_count", "frame_count", "overlap_frames")
+            if k in seg_meta
+        }
+
+    return CameraPage(
+        cameras=cameras,
+        images=images,
+        times=times,
+        time_meta=meta,
+        total=total,
+        offset=offset,
+        next_offset=offset + limit if offset + limit < total else None,
+    )
+
+
 def read_camera_page(path: str | Path, *, offset: int = 0, limit: int = 100_000) -> CameraPage:
     """Read a page of poses and their times; never open points or pixel bodies.
 
-    Scans pose headers to determine the total; BIN observations are seeked over.
-    All intrinsics are returned so each page is independently interpretable.
+    Supports ``colmap4d.v2`` (separating posed vs unposed images without ever
+    fabricating poses) and legacy v1 COLMAP4D models.
     """
     _bounds(offset, limit)
+    v2 = _v2_root(path)
+    if v2 is not None:
+        return _read_v2_camera_page(v2, offset=offset, limit=limit)
+
     root = _directory(path)
     camera_path = _table(root, "cameras")
+    _assert_not_v2_table(camera_path)
     if camera_path.stat().st_size > _MAX_SMALL:
         raise ValueError("Camera table exceeds preview budget")
     cameras = (read_cameras_bin if camera_path.suffix == ".bin" else read_cameras_txt)(camera_path)
@@ -293,6 +557,7 @@ def _text_rows(path: Path):
 
 
 def _point_count(path: Path) -> int:
+    _assert_not_v2_table(path)
     if path.suffix == ".txt":
         return sum(1 for _ in _text_rows(path))
     with path.open("rb") as stream:
@@ -304,6 +569,7 @@ def _point_count(path: Path) -> int:
 
 
 def _points_at(path: Path, indices: list[int]) -> list[Point3D]:
+    _assert_not_v2_table(path)
     if not indices:
         return []
     result = []
@@ -349,7 +615,53 @@ def _points_at(path: Path, indices: list[int]) -> list[Point3D]:
     return result
 
 
+def iter_v2_point_records(
+    path: str | Path,
+    indices: list[int],
+) -> Iterator[tuple[Point3D, int | None]]:
+    """Stream selected ``Point3DV2`` rows via ``O(1)`` disk seeks without loading the full table."""
+    v2 = _v2_root(path)
+    if v2 is None:
+        raise ValueError(f"{path} is not a colmap4d.v2 model directory")
+    manifest = read_manifest(v2)
+    tpath = resolve_table_path(v2, manifest, "points3D")
+    with TableRandomAccessReader(tpath, "points3D") as reader:
+        for idx in indices:
+            pt = reader.get_at(idx)
+            yield (
+                Point3D(pt.point3d_id, list(pt.xyz), list(pt.rgb), pt.error, None),
+                pt.time_ns,
+            )
+
+
+def v2_point_count(path: str | Path) -> int:
+    """O(1) ``points3D`` record count from the 64-byte ``colmap4d.v2`` header."""
+    v2 = _v2_root(path)
+    if v2 is None:
+        raise ValueError(f"{path} is not a colmap4d.v2 model directory")
+    manifest = read_manifest(v2)
+    tpath = resolve_table_path(v2, manifest, "points3D")
+    return read_table_header(tpath, "points3D").record_count
+
+
 def _point_batch(path: str | Path, offset: int, indices_fn) -> PointBatch:
+    v2 = _v2_root(path)
+    if v2 is not None:
+        manifest = read_manifest(v2)
+        tpath = resolve_table_path(v2, manifest, "points3D")
+        with TableRandomAccessReader(tpath, "points3D") as reader:
+            total = len(reader)
+            indices = indices_fn(total)
+            points: list[Point3D] = []
+            times: dict[int, int] = {}
+            for idx in indices:
+                pt = reader.get_at(idx)
+                points.append(Point3D(pt.point3d_id, list(pt.xyz), list(pt.rgb), pt.error, None))
+                if pt.time_ns is not None:
+                    times[pt.point3d_id] = pt.time_ns
+        next_offset = indices[-1] + 1 if indices and indices[-1] + 1 < total else None
+        return PointBatch(points, times, total, offset, next_offset)
+
     root = _directory(path)
     table = _table(root, "points3D")
     total = _point_count(table)
@@ -365,9 +677,8 @@ def _point_batch(path: str | Path, offset: int, indices_fn) -> PointBatch:
 def read_point_page(path: str | Path, *, offset: int = 0, limit: int = 200_000) -> PointBatch:
     """Read consecutive source rows without decoding skipped geometry/tracks.
 
-    Variable-length BIN tables require walking preceding track-count headers;
-    this is O(offset + limit) header work, not constant-time random access.
-    TXT counts rows in a separate streaming pass. No persistent index is built.
+    For ``colmap4d.v2``, uses true O(1) indexed seeks via ``TableRandomAccessReader``.
+    For legacy v1 BIN tables, walks preceding track-count headers.
     """
     _bounds(offset, limit)
     return _point_batch(path, offset, lambda n: list(range(min(offset, n), min(offset + limit, n))))
@@ -473,8 +784,6 @@ def preview_files(
     if part != "cameras":
         raise ValueError("part must be cameras or points")
     page = read_camera_page(path, offset=offset, limit=100_000 if limit is None else limit)
-    root = _directory(path)
-    table = _table(root, "cameras")
     images = _U64.pack(len(page.images)) + b"".join(
         _IMAGE.pack(im.id, *im.qvec, *im.tvec, im.camera_id)
         + im.name.encode("utf-8")
@@ -487,9 +796,28 @@ def preview_files(
     estimated = conversion.get("estimated") is True or (
         "synthetic" in str(conversion.get("timestamp_mode", ""))
     )
+
+    v2 = _v2_root(path)
+    if v2 is not None:
+        cam_filename = "cameras.bin"
+        cam_bytes = _encode_cameras_bin(page.cameras)
+        unposed = page.time_meta.get("unposed_images")
+        if page.images:
+            image_names = [im.name for im in page.images.values()]
+        elif isinstance(unposed, list):
+            image_names = [str(e["name"]) for e in unposed if isinstance(e, dict) and "name" in e]
+        else:
+            image_names = []
+    else:
+        root = _directory(path)
+        table = _table(root, "cameras")
+        cam_filename = table.name
+        cam_bytes = table.read_bytes()
+        image_names = [im.name for im in page.images.values()]
+
     return PreviewFiles(
         {
-            table.name: table.read_bytes(),
+            cam_filename: cam_bytes,
             "images.bin": images,
             "points3D.bin": _U64.pack(0),
             "times.bin": _time_bytes(page.times, point=False),
@@ -497,7 +825,7 @@ def preview_files(
         },
         page.total,
         0,
-        [im.name for im in page.images.values()],
+        image_names,
         estimated,
         _camera_bounds(page.images),
         page.next_offset,

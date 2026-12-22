@@ -1143,6 +1143,29 @@ class TableRandomAccessReader:
         with _trusted_decode_context(self._registry):
             return self._decoder(rec_bytes, rid_key, self._fid_map, f"{self.path}[id={rid_key}]")
 
+    def get_at(self, index: int) -> Any:
+        """Read ONE record by 0-based sorted-index position via ``O(1)`` disk ``seek``."""
+        if (
+            isinstance(index, bool)
+            or type(index) is not int
+            or index < 0
+            or index >= self.header.record_count
+        ):
+            raise IndexError(
+                f"{self.path}: index {index} out of range [0, {self.header.record_count})"
+            )
+        rid, rec_off, rec_len = self._read_index_at(index)
+        if rec_off < self.header.payload_offset or rec_off + rec_len > self.header.file_size:
+            raise ValueError(
+                f"{self.path}: index entry {index} (id={rid}) out of payload bounds"
+            )
+        self._fh.seek(rec_off)
+        rec_bytes = self._fh.read(rec_len)
+        if len(rec_bytes) != rec_len:
+            raise ValueError(f"{self.path}: truncated payload for index {index} (id={rid})")
+        with _trusted_decode_context(self._registry):
+            return self._decoder(rec_bytes, rid, self._fid_map, f"{self.path}[id={rid}]")
+
     def read_ids(self) -> list[int]:
         """Read only the sorted record IDs from the index without touching record payloads."""
         self._fh.seek(self.header.index_offset)

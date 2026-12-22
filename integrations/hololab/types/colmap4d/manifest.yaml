@@ -1,24 +1,17 @@
 apiVersion: hololab.dev/v1
 kind: Type
 name: colmap4d
-version: 0.3.0
-codec: colmap4d_codec:RigGroupScene
-dependencies:
-  - colmap4d-cams@0.2.0
-  - colmap4d-images@0.1.0
-  - colmap4d-point-cloud@0.2.0
+version: 0.4.0
+codec: colmap4d_codec:Colmap4DModel
+summary: summary.py:summary
+summary_role: fields
 preview:
   viewer: colmap4d
-  member: sparse/0
+  member: "."
 preview_rule:
   order: 0
   override: missing
   preview:
     viewer: colmap4d
-    member: sparse/0
+    member: "."
 preview_terminal: true
-array_access:
-  axis: rig_group
-  element: colmap4d@0.3.0
-  element_storage: dir
-  sliceable: true
