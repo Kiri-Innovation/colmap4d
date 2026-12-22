@@ -1,36 +1,67 @@
-"""Stdlib-only HoloLab summary hook for canonical colmap4d (v2) + legacy v1 detection.
+"""Stdlib-only HoloLab summary hook for canonical colmap4d (v2, 4/5-table) + legacy v1 detection.
 
-Detects canonical ``colmap4d.v2`` via ``manifest.json`` + 64-byte self-describing
-table headers without external dependencies. Legacy v1 directories (``sparse/0``)
-are explicitly labeled ``colmap4d.v1_legacy`` rather than misrepresented as v2.
+Detects canonical ``colmap4d.v2`` via ``manifest.json`` (honoring custom
+``manifest.tables`` paths including optional 5th table ``sensors``) + 64-byte
+self-describing table headers without external dependencies. Legacy v1
+directories (``sparse/0``) are explicitly labeled ``colmap4d.v1_legacy`` rather
+than misrepresented as v2.
 """
 
 from __future__ import annotations
 
 import json
 import struct
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 _FILE_HEADER = struct.Struct("<8sHHIQQQQQQ")
 _U64 = struct.Struct("<Q")
-_TABLES = (
-    ("cameras", "cameras.bin", b"C4V2CAM\x00"),
-    ("images", "images.bin", b"C4V2IMG\x00"),
-    ("points3D", "points3D.bin", b"C4V2P3D\x00"),
-    ("tracks", "tracks.bin", b"C4V2TRK\x00"),
-)
+_TABLE_MAGICS = {
+    "cameras": b"C4V2CAM\x00",
+    "images": b"C4V2IMG\x00",
+    "points3D": b"C4V2P3D\x00",
+    "tracks": b"C4V2TRK\x00",
+    "sensors": b"C4V2SEN\x00",
+}
+_V2_MAGIC_SET = frozenset(_TABLE_MAGICS.values())
+
+
+def _safe_relpath(root: Path, rel: object) -> Path | None:
+    if not isinstance(rel, str) or not rel or rel.startswith("/") or "\\" in rel or "\x00" in rel:
+        return None
+    posix = PurePosixPath(rel)
+    if posix.is_absolute() or any(part in ("", ".", "..") for part in posix.parts):
+        return None
+    cur = root
+    for part in posix.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    try:
+        cur.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return None
+    return cur
 
 
 def _read_v2_table_count(path: Path, expected_magic: bytes) -> int | None:
-    if not path.is_file():
+    if not path.is_file() or path.is_symlink():
         return None
     try:
+        actual_size = path.stat().st_size
         with path.open("rb") as fh:
             raw = fh.read(_FILE_HEADER.size)
         if len(raw) != _FILE_HEADER.size:
             return None
-        magic, ver, _flags, hdr_size, record_count = _FILE_HEADER.unpack(raw)[:5]
-        if magic != expected_magic or ver != 2 or hdr_size != _FILE_HEADER.size:
+        magic, ver, flags, hdr_size, record_count, _so, _ss, _io, _po, decl_size = (
+            _FILE_HEADER.unpack(raw)
+        )
+        if (
+            magic != expected_magic
+            or ver != 2
+            or flags != 0
+            or hdr_size != _FILE_HEADER.size
+            or decl_size != actual_size
+        ):
             return None
         return int(record_count)
     except OSError:
@@ -52,9 +83,7 @@ def _read_v1_bin_count(path: Path) -> int | None:
     try:
         with path.open("rb") as fh:
             raw = fh.read(8)
-        if len(raw) != 8:
-            return None
-        if raw in (b"C4V2CAM\x00", b"C4V2IMG\x00", b"C4V2P3D\x00", b"C4V2TRK\x00"):
+        if len(raw) != 8 or raw in _V2_MAGIC_SET:
             return None
         return int(_U64.unpack(raw)[0])
     except OSError:
@@ -62,11 +91,24 @@ def _read_v1_bin_count(path: Path) -> int | None:
 
 
 def _summary_v2(path: Path, manifest: dict) -> dict:
-    counts = {}
-    for key, filename, magic in _TABLES:
-        count = _read_v2_table_count(path / filename, magic)
-        if count is not None:
-            counts[key] = count
+    raw_tables = manifest.get("tables")
+    tables = raw_tables if isinstance(raw_tables, dict) else {}
+    counts: dict[str, int] = {}
+
+    for key in ("cameras", "images", "points3D", "tracks"):
+        rel = tables.get(key, f"{key}.bin")
+        tpath = _safe_relpath(path, rel)
+        if tpath is not None:
+            cnt = _read_v2_table_count(tpath, _TABLE_MAGICS[key])
+            if cnt is not None:
+                counts[key] = cnt
+
+    has_sensors = "sensors" in tables
+    sensors_count: int | None = None
+    if has_sensors:
+        spath = _safe_relpath(path, tables["sensors"])
+        if spath is not None:
+            sensors_count = _read_v2_table_count(spath, _TABLE_MAGICS["sensors"])
 
     has_point_maps = (path / "point_maps").is_dir() and any((path / "point_maps").iterdir())
     has_ray_grids = (path / "ray_grids").is_dir() and any((path / "ray_grids").iterdir())
@@ -95,6 +137,8 @@ def _summary_v2(path: Path, manifest: dict) -> dict:
     fields = {
         "format": "colmap4d.v2",
         "format_version": 2,
+        "sensors": sensors_count,
+        "has_sensors": has_sensors,
         "cameras": counts.get("cameras", 0),
         "images": counts.get("images", 0),
         "points3D": counts.get("points3D", 0),
@@ -152,8 +196,14 @@ def _summary_v1_legacy(path: Path) -> dict | None:
     fields: dict = {
         "format": "colmap4d.v1_legacy",
         "format_version": 1,
+        "sensors": None,
+        "has_sensors": False,
     }
-    for key, filename in (("cameras", "cameras.bin"), ("images", "images.bin"), ("points3D", "points3D.bin")):
+    for key, filename in (
+        ("cameras", "cameras.bin"),
+        ("images", "images.bin"),
+        ("points3D", "points3D.bin"),
+    ):
         cnt = _read_v1_bin_count(sparse / filename)
         if cnt is not None:
             fields[key] = cnt
@@ -168,9 +218,13 @@ def _summary_v1_legacy(path: Path) -> dict | None:
                     fields["time_convention"] = tmeta["time_convention"]
         except (OSError, ValueError):
             pass
-    fields["has_point_maps"] = (sparse / "point_maps.json").is_file() or (sparse / "depth_maps.json").is_file()
+    fields["has_point_maps"] = (sparse / "point_maps.json").is_file() or (
+        sparse / "depth_maps.json"
+    ).is_file()
     fields["has_ray_grids"] = (sparse / "ray_grids.json").is_file()
-    fields["migration_note"] = "Legacy colmap4d v1 artifact; use col4d/colmap4d-v1-to-v2 to convert to canonical v2."
+    fields["migration_note"] = (
+        "Legacy colmap4d v1 artifact; use col4d/colmap4d-v1-to-v2 to convert to canonical v2."
+    )
     return {"kind": "colmap4d", "fields": fields}
 
 
@@ -178,12 +232,17 @@ def summary(path: Path, storage: str):
     if storage != "dir":
         return None
     manifest_path = path / "manifest.json"
-    if manifest_path.is_file():
+    if manifest_path.is_file() and not manifest_path.is_symlink():
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        if isinstance(manifest, dict) and manifest.get("format") == "colmap4d.v2":
+        if (
+            isinstance(manifest, dict)
+            and manifest.get("format") == "colmap4d.v2"
+            and type(manifest.get("format_version")) is int
+            and manifest.get("format_version") == 2
+        ):
             return _summary_v2(path, manifest)
         return None
     return _summary_v1_legacy(path)

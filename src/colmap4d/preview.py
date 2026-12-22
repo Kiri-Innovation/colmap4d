@@ -37,7 +37,13 @@ _CAMERA_HEAD = struct.Struct("<IIQQ")
 _IMAGE = struct.Struct("<IdddddddI")
 _POINT = struct.Struct("<QdddBBBdQ")
 _MAX_SMALL = 16 * 1024 * 1024
-_V2_MAGICS = (b"C4V2CAM\x00", b"C4V2IMG\x00", b"C4V2P3D\x00", b"C4V2TRK\x00")
+_V2_MAGICS = (
+    b"C4V2CAM\x00",
+    b"C4V2IMG\x00",
+    b"C4V2P3D\x00",
+    b"C4V2TRK\x00",
+    b"C4V2SEN\x00",
+)
 
 
 @dataclass
@@ -59,6 +65,8 @@ class ComponentSizes:
     unposed_image_count: int | None = None
     points3d_count: int | None = None
     tracks_count: int | None = None
+    sensors_count: int | None = None
+    has_sensors_table: bool = False
     clock_domain: str | None = None
     pi4_stage: str | None = None
 
@@ -224,9 +232,10 @@ def _stat_pixels_dir(pixels: Path) -> tuple[int | None, str | None]:
 def inspect_components(path: str | Path) -> ComponentSizes:
     """Stat component tables and every pixel file, without parsing table bodies.
 
-    ``path`` can be a ``colmap4d.v2`` model root, legacy bundle root, sparse
-    directory, or split component root. Pixel symlinks/IO errors yield an
-    unknown size rather than an underestimate.
+    ``path`` can be a ``colmap4d.v2`` model root (4-table or 5-table with custom
+    ``manifest.tables`` paths), legacy bundle root, sparse directory, or split
+    component root. Pixel symlinks/IO errors yield an unknown size rather than
+    an underestimate.
     """
     v2 = _v2_root(path)
     if v2 is not None:
@@ -236,16 +245,26 @@ def inspect_components(path: str | Path) -> ComponentSizes:
         if mpath.is_file():
             files["manifest.json"] = mpath.stat().st_size
         counts: dict[str, int] = {}
-        for table_name in ("cameras", "images", "points3D", "tracks"):
+        table_sizes: dict[str, int] = {}
+        has_sensors_table = "sensors" in manifest.tables
+        declared_tables = ["cameras", "images", "points3D", "tracks"]
+        if has_sensors_table:
+            declared_tables.append("sensors")
+        for table_name in declared_tables:
             tpath = resolve_table_path(v2, manifest, table_name)
             if tpath.is_file():
                 hdr = read_table_header(tpath, table_name)
-                files[tpath.name] = hdr.file_size
+                rel_key = manifest.tables[table_name]
+                files[rel_key] = hdr.file_size
+                table_sizes[table_name] = hdr.file_size
                 counts[table_name] = hdr.record_count
-        cameras_bytes = sum(
-            n for name, n in files.items() if name in ("manifest.json", "cameras.bin", "images.bin")
+        cameras_bytes = (
+            files.get("manifest.json", 0)
+            + table_sizes.get("cameras", 0)
+            + table_sizes.get("images", 0)
+            + table_sizes.get("sensors", 0)
         )
-        geometry_bytes = files.get("points3D.bin", 0)
+        geometry_bytes = table_sizes.get("points3D", 0)
         point_times_bytes = 0
         points_bytes = geometry_bytes
         pixel_bytes, pixel_err = _stat_pixels_dir(v2 / "images")
@@ -263,6 +282,8 @@ def inspect_components(path: str | Path) -> ComponentSizes:
             images_count=counts.get("images", 0),
             points3d_count=counts.get("points3D", 0),
             tracks_count=counts.get("tracks", 0),
+            sensors_count=counts.get("sensors", 0) if has_sensors_table else None,
+            has_sensors_table=has_sensors_table,
             clock_domain=manifest.clock_domain,
             pi4_stage=_v2_pi4_stage(manifest.extra),
         )
@@ -418,6 +439,14 @@ def _read_v2_camera_page(v2_root: Path, *, offset: int, limit: int) -> CameraPag
     _, cams_v2 = read_table_file(cam_path, "cameras")
     cameras = {cid: _v2_camera_to_wire(cam) for cid, cam in cams_v2.items()}
 
+    has_sensors_table = "sensors" in manifest.tables
+    sensors_v2: dict[int, Any] = {}
+    if has_sensors_table:
+        sen_path = resolve_table_path(v2_root, manifest, "sensors")
+        if sen_path.stat().st_size > _MAX_SMALL:
+            raise ValueError("Sensor table exceeds preview budget")
+        _, sensors_v2 = read_table_file(sen_path, "sensors")
+
     img_path = resolve_table_path(v2_root, manifest, "images")
     p3d_hdr = read_table_header(resolve_table_path(v2_root, manifest, "points3D"), "points3D")
     trk_hdr = read_table_header(resolve_table_path(v2_root, manifest, "tracks"), "tracks")
@@ -425,8 +454,12 @@ def _read_v2_camera_page(v2_root: Path, *, offset: int, limit: int) -> CameraPag
     images: dict[int, Image] = {}
     times: dict[int, int] = {}
     unposed_entries: list[dict[str, Any]] = []
+    observations_entries: list[dict[str, Any]] = []
     posed_count = 0
     unposed_count = 0
+    attributed_count = 0
+    unattributed_count = 0
+    sensor_image_counts: dict[int, int] = {}
 
     with TableRandomAccessReader(img_path, "images") as reader:
         total = len(reader)
@@ -437,7 +470,34 @@ def _read_v2_camera_page(v2_root: Path, *, offset: int, limit: int) -> CameraPag
             retained_bytes += 73 + len(im_v2.name.encode("utf-8"))
             if retained_bytes > _MAX_SMALL:
                 raise ValueError("Camera page exceeds preview byte budget; request a smaller page")
-            if im_v2.has_pose and im_v2.qvec is not None and im_v2.tvec is not None:
+            sid = im_v2.sensor_id
+            if sid is not None:
+                if not has_sensors_table or sid not in sensors_v2:
+                    raise ValueError(
+                        f"image {im_v2.image_id} references missing sensor_id {sid}"
+                    )
+                attributed_count += 1
+                sensor_image_counts[sid] = sensor_image_counts.get(sid, 0) + 1
+                sname = sensors_v2[sid].name
+            else:
+                unattributed_count += 1
+                sname = None
+
+            has_pose = bool(im_v2.has_pose and im_v2.qvec is not None and im_v2.tvec is not None)
+            obs_item = {
+                "id": int(im_v2.image_id),
+                "camera_id": int(im_v2.camera_id),
+                "sensor_id": int(sid) if sid is not None else None,
+                "sensor_name": sname,
+                "name": im_v2.name,
+                "has_pose": has_pose,
+                "time_ns": im_v2.time_ns,
+                "time_ns_str": str(im_v2.time_ns) if im_v2.time_ns is not None else None,
+            }
+            observations_entries.append(obs_item)
+
+            if has_pose:
+                assert im_v2.qvec is not None and im_v2.tvec is not None
                 posed_count += 1
                 images[im_v2.image_id] = Image(
                     im_v2.image_id,
@@ -452,20 +512,13 @@ def _read_v2_camera_page(v2_root: Path, *, offset: int, limit: int) -> CameraPag
                     times[im_v2.image_id] = im_v2.time_ns
             else:
                 unposed_count += 1
-                unposed_entries.append(
-                    {
-                        "id": int(im_v2.image_id),
-                        "camera_id": int(im_v2.camera_id),
-                        "name": im_v2.name,
-                        "time_ns": im_v2.time_ns,
-                    }
-                )
+                unposed_entries.append(obs_item)
 
+    observations_entries.sort(key=lambda e: (e["time_ns"] is None, e["time_ns"] or 0, e["id"]))
     unposed_entries.sort(key=lambda e: (e["time_ns"] is None, e["time_ns"] or 0, e["id"]))
-    all_times = list(times.values()) + [
-        e["time_ns"] for e in unposed_entries if e["time_ns"] is not None
-    ]
+    all_times = [e["time_ns"] for e in observations_entries if e["time_ns"] is not None]
     time_range_ns = [min(all_times), max(all_times)] if all_times else None
+    time_range_ns_str = [str(time_range_ns[0]), str(time_range_ns[1])] if time_range_ns else None
     pi4_stage = _v2_pi4_stage(manifest.extra)
 
     meta: dict[str, Any] = {
@@ -476,13 +529,29 @@ def _read_v2_camera_page(v2_root: Path, *, offset: int, limit: int) -> CameraPag
         "time_convention": manifest.time_convention,
         "length_unit": manifest.length_unit,
         "has_poses": posed_count > 0,
+        "cameras_count": len(cameras),
         "posed_image_count": posed_count,
         "unposed_image_count": unposed_count,
         "points3d_count": p3d_hdr.record_count,
         "tracks_count": trk_hdr.record_count,
+        "has_sensors_table": has_sensors_table,
+        "sensors_count": len(sensors_v2) if has_sensors_table else None,
+        "attributed_image_count": attributed_count,
+        "unattributed_image_count": unattributed_count,
         "pi4_stage": pi4_stage,
         "time_range_ns": time_range_ns,
+        "time_range_ns_str": time_range_ns_str,
+        "observations": observations_entries,
     }
+    if has_sensors_table:
+        meta["sensors"] = [
+            {
+                "sensor_id": int(sid),
+                "name": sensors_v2[sid].name,
+                "image_count": sensor_image_counts.get(sid, 0),
+            }
+            for sid in sorted(sensors_v2)
+        ]
     if unposed_entries:
         meta["unposed_images"] = unposed_entries
     seg_meta = manifest.extra.get("pi4_window_segment")
@@ -508,7 +577,8 @@ def read_camera_page(path: str | Path, *, offset: int = 0, limit: int = 100_000)
     """Read a page of poses and their times; never open points or pixel bodies.
 
     Supports ``colmap4d.v2`` (separating posed vs unposed images without ever
-    fabricating poses) and legacy v1 COLMAP4D models.
+    fabricating poses, and exposing physical ``sensors`` independently from
+    intrinsic ``cameras``) and legacy v1 COLMAP4D models.
     """
     _bounds(offset, limit)
     v2 = _v2_root(path)
@@ -538,11 +608,42 @@ def read_camera_page(path: str | Path, *, offset: int = 0, limit: int = 100_000)
     if not isinstance(meta, dict):
         raise ValueError("Invalid time_meta.json")
     times = _selected_times(_table(root, "times", optional=True), set(images), point=False)
+    v1_obs = [
+        {
+            "id": int(im.id),
+            "camera_id": int(im.camera_id),
+            "sensor_id": None,
+            "sensor_name": None,
+            "name": im.name,
+            "has_pose": True,
+            "time_ns": times.get(im.id),
+            "time_ns_str": str(times[im.id]) if im.id in times else None,
+        }
+        for im in images.values()
+    ]
+    v1_obs.sort(key=lambda e: (e["time_ns"] is None, e["time_ns"] or 0, e["id"]))
+    v1_times = [e["time_ns"] for e in v1_obs if e["time_ns"] is not None]
+    v1_meta = dict(meta)
+    v1_meta.setdefault("format", "colmap4d.v1_legacy")
+    v1_meta.setdefault("format_version", 1)
+    v1_meta["cameras_count"] = len(cameras)
+    v1_meta["has_poses"] = len(images) > 0
+    v1_meta["posed_image_count"] = len(images)
+    v1_meta["unposed_image_count"] = 0
+    v1_meta["has_sensors_table"] = False
+    v1_meta["sensors_count"] = None
+    v1_meta["attributed_image_count"] = 0
+    v1_meta["unattributed_image_count"] = len(images)
+    v1_meta["time_range_ns"] = [min(v1_times), max(v1_times)] if v1_times else None
+    v1_meta["time_range_ns_str"] = (
+        [str(min(v1_times)), str(max(v1_times))] if v1_times else None
+    )
+    v1_meta["observations"] = v1_obs
     return CameraPage(
         cameras,
         images,
         times,
-        meta,
+        v1_meta,
         total,
         offset,
         offset + limit if offset + limit < total else None,
