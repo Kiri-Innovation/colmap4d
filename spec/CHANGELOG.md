@@ -17,6 +17,12 @@ README "Versioning" section). Each entry is tagged by category:
   allowing ties and gaps), built-in `colmap4d/v2/fields.json` extension registry
   (`Image.source_observation_id`, `Image.dynamic_mask_path`, `Point3D.velocity`), and v1/COLMAP
   importers. **Frozen v1.0 (`spec/colmap4d-v1.0.md`) and `conformance/golden/**` are unchanged.**
+- **[clarification]** Hardened [`spec/colmap4d-v2.0-draft.md`](colmap4d-v2.0-draft.md) directory
+  overwrite guards (symlinks, non-empty unknown dirs, expanded legacy markers), explicit POSIX
+  staged-commit / backup-swap rollback semantics, unique `manifest.tables` paths, cross-model
+  time/scale merge guards (disallowing merge of undeclared `clock_domain=null` timed models or
+  conflicting `time_convention`/`meters_per_unit`), and directory-level sidecar synchronization
+  (`crop_v2_dir`, `renumber_v2_dir`, `merge_v2_dirs`).
 
 ## Optional extensions (additive to frozen v1.0)
 

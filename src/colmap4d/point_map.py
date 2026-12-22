@@ -2388,6 +2388,118 @@ def write_point_map_file(
     return out
 
 
+def rewrite_point_map_file_identity(
+    src_path: str | Path,
+    dst_path: str | Path,
+    *,
+    image_id: int,
+    camera_id: int | None,
+    ray_grid_id: str | None,
+) -> PointMapHeader:
+    """Zero-dep, bit-exact copy of ``.c4pm`` updating header IDs."""
+    iid = _check_uint32(image_id, "image_id")
+    cid = None if camera_id is None else _check_uint32(camera_id, "camera_id")
+    src = Path(src_path)
+    dst = Path(dst_path)
+    if dst.is_symlink():
+        raise ValueError(f"{dst}: symlink is not allowed")
+
+    old = read_point_map_header(src)
+    has_depth = bool(old.field_mask & _FIELD_MASK_D)
+    if ray_grid_id is not None:
+        _validate_ray_grid_id(ray_grid_id)
+        if not has_depth:
+            raise ValueError("ray_grid_id must not be set on XYZ-only point_maps")
+        if cid is None:
+            raise ValueError("camera_id is required when ray_grid_id is set")
+
+    flags = 0
+    if old.has_valid_mask:
+        flags |= _PM_FLAG_HAS_VALID_MASK
+    if old.has_confidence:
+        flags |= _PM_FLAG_HAS_CONFIDENCE
+    if cid is not None:
+        flags |= _PM_FLAG_HAS_CAMERA_ID
+    if ray_grid_id is not None:
+        flags |= _PM_FLAG_HAS_RAY_GRID_ID
+        id_bytes = ray_grid_id.encode("utf-8")
+        id_pad = _align8_pad(len(id_bytes))
+    else:
+        id_bytes = b""
+        id_pad = 0
+
+    head = _PM_HEADER_STRUCT.pack(
+        POINT_MAP_MAGIC,
+        POINT_MAP_BINARY_VERSION,
+        old.field_mask,
+        flags,
+        _PM_DTYPE_TO_CODE[old.dtype],
+        _PM_COLOR_DTYPE_TO_CODE[old.color_dtype],
+        _PM_DEPTH_KIND_TO_CODE[old.depth_kind],
+        _PM_POLICY_TO_CODE[old.xyz_depth_consistency],
+        len(id_bytes),
+        old.width,
+        old.height,
+        iid,
+        0 if cid is None else cid,
+        0,
+    )
+
+    pixels = old.width * old.height
+    geom_item = _PM_DTYPE_ELEM_SIZE[old.dtype]
+    sections: list[tuple[int, int]] = []
+    if old.xyz_offset is not None:
+        sections.append((old.xyz_offset, pixels * 3 * geom_item))
+    if old.depth_offset is not None:
+        sections.append((old.depth_offset, pixels * geom_item))
+    if old.confidence_offset is not None:
+        sections.append((old.confidence_offset, pixels * geom_item))
+    if old.rgb_offset is not None:
+        assert old.color_dtype is not None
+        sections.append((old.rgb_offset, pixels * 3 * _PM_COLOR_ELEM_SIZE[old.color_dtype]))
+    if old.valid_mask_offset is not None:
+        sections.append((old.valid_mask_offset, pixels))
+
+    def _copy_sections(fh) -> None:
+        fh.write(head)
+        pos = len(head)
+        if id_bytes:
+            fh.write(id_bytes)
+            pos += len(id_bytes)
+            if id_pad:
+                fh.write(b"\x00" * id_pad)
+                pos += id_pad
+        with src.open("rb") as src_fh:
+            for sec_off, sec_len in sections:
+                pad = _align8_pad(pos)
+                if pad:
+                    fh.write(b"\x00" * pad)
+                    pos += pad
+                src_fh.seek(sec_off)
+                remaining = sec_len
+                while remaining > 0:
+                    chunk = src_fh.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        raise ValueError(f"{src}: unexpected EOF while copying .c4pm payload")
+                    fh.write(chunk)
+                    remaining -= len(chunk)
+                pos += sec_len
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _write_temp_file_and_fsync(
+        dst.parent,
+        prefix=f".{dst.stem}.",
+        suffix=".c4pm.tmp",
+        writer=_copy_sections,
+    )
+    try:
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return read_point_map_header(dst)
+
+
 def read_point_map_file(
     path: str | Path,
     *,
@@ -3620,6 +3732,32 @@ def lift_point_map_pixels_world_xyz(
 # --------------------------------------------------------------------------- #
 # Per-point_map time resolution & clock-domain-safe rebasing (zero-dep)
 # --------------------------------------------------------------------------- #
+def _load_model_time_sidecars(model_dir: str | Path) -> sidecar.Sidecars:
+    """Load model image timestamps & clock metadata from either colmap4d.v2 or v1 sidecars."""
+    d = Path(model_dir)
+    try:
+        from colmap4d.v2.binary import (
+            is_v2_model_dir,
+            read_manifest,
+            read_table_file,
+            resolve_table_path,
+        )
+
+        if is_v2_model_dir(d):
+            manifest = read_manifest(d)
+            _, images = read_table_file(resolve_table_path(d, manifest, "images"), "images")
+            times = {iid: img.time_ns for iid, img in images.items() if img.time_ns is not None}
+            tmeta: dict[str, Any] = {"time_unit": manifest.time_unit}
+            if manifest.clock_domain is not None:
+                tmeta["clock_domain"] = manifest.clock_domain
+            if manifest.time_convention is not None:
+                tmeta["time_convention"] = manifest.time_convention
+            return sidecar.Sidecars(times=times, points_t={}, time_meta=tmeta)
+    except Exception:
+        pass
+    return sidecar.load_sidecars(d)
+
+
 def resolve_point_map_time(
     meta: PointMapMeta,
     *,
@@ -3635,13 +3773,14 @@ def resolve_point_map_time(
       Its ``clock_domain`` / ``time_convention`` come from ``meta`` (or ``manifest`` default)
       and NEVER silently copy ``time_meta.json`` when undeclared.
     - ``time_source == "inherit_image"`` inherits ``times[image_id]`` + ``time_meta.json`` when
-      present; otherwise resolves to ``time_ns=None, source="missing"`` (NEVER ``0``).
+      present (or native ``colmap4d.v2`` ``images.bin`` + ``manifest.json``); otherwise resolves
+      to ``time_ns=None, source="missing"`` (NEVER ``0``).
     - ``time_source == "none"`` explicitly resolves to ``time_ns=None, source="none"`` even
       when ``times[image_id]`` exists.
     """
     sc = sidecars
     if sc is None and model_dir is not None:
-        sc = sidecar.load_sidecars(model_dir)
+        sc = _load_model_time_sidecars(model_dir)
     resolved_cam_id = meta.camera_id if meta.camera_id is not None else camera_id
 
     img_t_ns = sc.times.get(meta.image_id) if sc is not None else None
@@ -3753,7 +3892,7 @@ def resolve_point_maps_times(
     """
     model_path = _validate_model_dir(model_dir)
     manifest = load_point_maps_manifest(model_path, include_legacy=include_legacy)
-    sc = sidecars if sidecars is not None else sidecar.load_sidecars(model_path)
+    sc = sidecars if sidecars is not None else _load_model_time_sidecars(model_path)
     out: dict[int, ResolvedPointMapTime] = {}
     for iid, meta in manifest.point_maps.items():
         if base_model is not None and iid not in base_model.images:
@@ -3887,7 +4026,7 @@ def validate_point_maps(
     sc = sidecars
     if sc is None:
         try:
-            sc = sidecar.load_sidecars(model_path)
+            sc = _load_model_time_sidecars(model_path)
         except Exception:
             sc = sidecar.Sidecars()
     effective_timed_domains: set[str | None] = set()

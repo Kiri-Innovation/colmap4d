@@ -9,10 +9,10 @@ from colmap4d import sidecar
 from colmap4d.v2.binary import (
     TABLE_MAGICS,
     TableRandomAccessReader,
-    guard_directory_for_v2_write,
     read_manifest,
     read_table_file,
     resolve_table_path,
+    staged_v2_directory,
     write_manifest,
     write_table_file,
 )
@@ -69,12 +69,13 @@ class ModelV2:
         self, time_ns: int | None, *, t0_ns: int | None = None
     ) -> float | None:
         """Rebase a timestamp to seconds float relative to ``t0_ns`` (``None`` stays ``None``)."""
-        if time_ns is None:
+        checked_t = check_optional_int64_ns(time_ns, "time_ns")
+        if checked_t is None:
             return None
         origin = self.t0_ns() if t0_ns is None else check_optional_int64_ns(t0_ns, "t0_ns")
         if origin is None:
             raise ValueError("cannot rebase time_ns when model has no timed records and t0_ns=None")
-        return sidecar.rebase_to_seconds_f32(time_ns, origin)
+        return sidecar.rebase_to_seconds_f32(checked_t, origin)
 
     # ------------------------------------------------------------------ #
     # Camera mutations
@@ -225,6 +226,31 @@ class ModelV2:
             old_pt.observations = [o for o in old_pt.observations if o != ref]
         p2d.point3d_id = None
 
+    def remove_point2d(self, image_id: int, point2d_idx: int) -> None:
+        """Safely remove ``images[image_id].points2D[point2d_idx]`` and re-index inverse refs."""
+        iid = check_uint32(image_id, "image_id")
+        idx = check_uint32(point2d_idx, "point2d_idx")
+        if iid not in self.images:
+            raise KeyError(f"image_id {iid} not found")
+        img = self.images[iid]
+        if idx >= len(img.points2D):
+            raise IndexError(
+                f"image {iid}: point2d_idx {idx} out of range [0, {len(img.points2D)})"
+            )
+        self.unlink_observation(iid, idx)
+        del img.points2D[idx]
+        # Shift inverse ObservationRef.point2d_idx for all remaining linked points in this image
+        touched_pids = {p2d.point3d_id for p2d in img.points2D[idx:] if p2d.point3d_id is not None}
+        for pid in touched_pids:
+            pt = self.points3D.get(pid)
+            if pt is not None:
+                pt.observations = [
+                    ObservationRef(o.image_id, o.point2d_idx - 1)
+                    if (o.image_id == iid and o.point2d_idx > idx)
+                    else o
+                    for o in pt.observations
+                ]
+
     # ------------------------------------------------------------------ #
     # Point3D & Track bidirectional reciprocity mutations
     # ------------------------------------------------------------------ #
@@ -304,6 +330,17 @@ class ModelV2:
         iid = check_uint32(target_image_id, "target_image_id")
         if iid not in self.images:
             raise KeyError(f"target_image_id {iid} not found")
+        # Validate optional uv BEFORE mutating self.points3D / self.tracks (atomic on error)
+        pending_p2d: Point2DV2 | None = None
+        if uv is not None:
+            try:
+                uv_pair = tuple(uv)
+            except TypeError as exc:
+                raise ValueError(f"uv must be a length-2 (x, y) sequence, got {uv!r}") from exc
+            if len(uv_pair) != 2:
+                raise ValueError(f"uv must have 2 elements (x, y), got {len(uv_pair)}")
+            pending_p2d = Point2DV2(x=uv_pair[0], y=uv_pair[1], point3d_id=None)
+
         resolved_t = (
             self.images[iid].time_ns if (time_ns is None and inherit_image_time) else time_ns
         )
@@ -318,8 +355,8 @@ class ModelV2:
             extensions=dict(extensions) if extensions else {},
         )
         self.add_point3d(pt, create_track_if_missing=True)
-        if uv is not None:
-            self.add_point2d(iid, uv[0], uv[1], point3d_id=pt.point3d_id)
+        if pending_p2d is not None:
+            self.add_point2d(iid, pending_p2d.x, pending_p2d.y, point3d_id=pt.point3d_id)
         return pt
 
     def remove_point3d(self, point3d_id: int, *, drop_empty_track: bool = False) -> None:
@@ -364,6 +401,25 @@ class ModelV2:
                 raise ValueError(
                     f"track {tid}: member point3d_id {pid} already belongs to track {old_tid}"
                 )
+        if not sort_members:
+            seen_none = False
+            prev_t: int | None = None
+            for pid in track.point3d_ids:
+                t = self.points3D[pid].time_ns
+                if t is None:
+                    seen_none = True
+                else:
+                    if seen_none:
+                        raise ValueError(
+                            f"track {tid}: timed member point3d_id {pid} (time_ns={t}) cannot "
+                            "appear after untimed (None) member when sort_members=False"
+                        )
+                    if prev_t is not None and t < prev_t:
+                        raise ValueError(
+                            f"track {tid}: non-monotonic member time_ns ({t} < {prev_t}) at "
+                            f"point3d_id {pid} when sort_members=False"
+                        )
+                    prev_t = t
         self.tracks[tid] = track
         for pid in track.point3d_ids:
             self.points3D[pid].track_id = tid
@@ -443,25 +499,24 @@ def write_v2_model(
     validate: bool = True,
     registry: FieldRegistry | None = None,
 ) -> Path:
-    """Validate and atomically write a full ``colmap4d.v2`` model directory.
+    """Validate and stage-commit a full ``colmap4d.v2`` model directory.
 
-    Refuses to overwrite a legacy COLMAP / colmap4d v1 directory. Writes all 4 binary tables
-    before atomically writing ``manifest.json``.
+    Refuses to overwrite a legacy COLMAP / colmap4d v1 or unknown non-empty directory.
+    Writes all 4 binary tables + ``manifest.json`` into a sibling staging directory first:
+    - Fresh directory: single POSIX rename (atomic).
+    - Existing v2 directory (``overwrite=True``): backup-swap with rollback on failure.
     """
     from colmap4d.v2.validate import validate_v2_model
     from colmap4d.validate import exit_code
 
     if not isinstance(model, ModelV2):
         raise TypeError(f"expected ModelV2, got {type(model).__name__}")
+    reg = load_field_registry() if registry is None else registry
     if validate:
-        problems = validate_v2_model(model)
+        problems = validate_v2_model(model, registry=reg)
         if exit_code(problems) != 0:
             errs = [str(p) for p in problems if p.severity == "ERROR"]
             raise ValueError(f"refusing to write invalid colmap4d.v2 model: {errs[:5]}")
-
-    d = guard_directory_for_v2_write(model_dir, overwrite=overwrite)
-    d.mkdir(parents=True, exist_ok=True)
-    reg = load_field_registry() if registry is None else registry
 
     table_data = {
         "cameras": model.cameras,
@@ -469,12 +524,12 @@ def write_v2_model(
         "points3D": model.points3D,
         "tracks": model.tracks,
     }
-    for table in ("cameras", "images", "points3D", "tracks"):
-        tpath = resolve_table_path(d, model.manifest, table)
-        write_table_file(tpath, table, table_data[table], registry=reg)
-
-    write_manifest(d, model.manifest)
-    return d
+    with staged_v2_directory(model_dir, overwrite=overwrite) as stage_dir:
+        for table in ("cameras", "images", "points3D", "tracks"):
+            tpath = resolve_table_path(stage_dir, model.manifest, table)
+            write_table_file(tpath, table, table_data[table], registry=reg)
+        write_manifest(stage_dir, model.manifest)
+    return Path(model_dir)
 
 
 def read_v2_model(
@@ -508,7 +563,7 @@ def read_v2_model(
         tracks=tracks,
     )
     if validate:
-        problems = validate_v2_model(m)
+        problems = validate_v2_model(m, registry=reg)
         if exit_code(problems) != 0:
             errs = [str(p) for p in problems if p.severity == "ERROR"]
             raise ValueError(f"{d}: invalid colmap4d.v2 model: {errs[:5]}")

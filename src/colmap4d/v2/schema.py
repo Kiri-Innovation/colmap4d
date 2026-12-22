@@ -8,8 +8,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from colmap4d.colmap_io import _MODEL_NAME_TO_ID, _MODEL_NUM_PARAMS
-from colmap4d.ray_depth import _validate_ray_grid_id
-from colmap4d.v2.registry import load_field_registry
+from colmap4d.ray_depth import _validate_ray_grid_id, _validate_relpath
+from colmap4d.v2.registry import (
+    FieldRegistry,
+    _is_trusted_decode,
+    active_field_registry,
+)
 
 FORMAT_NAME = "colmap4d.v2"
 FORMAT_VERSION = 2
@@ -186,7 +190,56 @@ class CameraV2:
             self.model = "RAY_GRID"
             self.params = ()
 
-        self.extensions = load_field_registry().validate_extensions_dict("cameras", self.extensions)
+        if not _is_trusted_decode():
+            self.extensions = active_field_registry().validate_extensions_dict(
+                "cameras", self.extensions
+            )
+
+    def revalidate(self, registry: FieldRegistry | None = None) -> None:
+        """Re-check all field invariants (catches post-construction in-place mutations)."""
+        reg = active_field_registry() if registry is None else registry
+        self.camera_id = check_uint32(self.camera_id, "camera.camera_id")
+        self.width = check_uint32(self.width, "camera.width")
+        self.height = check_uint32(self.height, "camera.height")
+        if self.width <= 0 or self.height <= 0:
+            raise ValueError(f"camera {self.camera_id}: width and height must be > 0")
+        if self.intrinsics_kind not in CAMERA_INTRINSICS_KINDS:
+            raise ValueError(
+                f"camera {self.camera_id}: intrinsics_kind must be one of "
+                f"{CAMERA_INTRINSICS_KINDS}, got {self.intrinsics_kind!r}"
+            )
+        if self.intrinsics_kind == "parametric":
+            if self.ray_grid_id is not None:
+                raise ValueError(
+                    f"camera {self.camera_id}: parametric camera must have ray_grid_id=None"
+                )
+            if not isinstance(self.model, str) or self.model not in _MODEL_NAME_TO_ID:
+                raise ValueError(
+                    f"camera {self.camera_id}: unsupported parametric COLMAP model {self.model!r}"
+                )
+            expected_n = _MODEL_NUM_PARAMS[_MODEL_NAME_TO_ID[self.model]]
+            params_t = tuple(
+                check_finite_float(p, f"camera.params[{i}]") for i, p in enumerate(self.params)
+            )
+            if len(params_t) != expected_n:
+                raise ValueError(
+                    f"camera {self.camera_id} ({self.model}): expected {expected_n} params, "
+                    f"got {len(params_t)}"
+                )
+        else:
+            if self.ray_grid_id is None:
+                raise ValueError(
+                    f"camera {self.camera_id}: ray_grid camera requires explicit ray_grid_id"
+                )
+            _validate_ray_grid_id(self.ray_grid_id)
+            if self.params:
+                raise ValueError(f"camera {self.camera_id}: ray_grid camera must have empty params")
+            if self.model != "RAY_GRID":
+                raise ValueError(
+                    f"camera {self.camera_id}: ray_grid camera must have model='RAY_GRID', "
+                    f"got {self.model!r}"
+                )
+        reg.validate_extensions_dict("cameras", self.extensions)
 
 
 @dataclass
@@ -205,6 +258,14 @@ class Point2DV2:
             if pid == INVALID_POINT3D_ID:
                 raise ValueError("point2d.point3d_id cannot equal sentinel 2^64-1")
             self.point3d_id = pid
+
+    def revalidate(self) -> None:
+        check_finite_float(self.x, "point2d.x")
+        check_finite_float(self.y, "point2d.y")
+        if self.point3d_id is not None:
+            pid = check_uint64(self.point3d_id, "point2d.point3d_id")
+            if pid == INVALID_POINT3D_ID:
+                raise ValueError("point2d.point3d_id cannot equal sentinel 2^64-1")
 
 
 @dataclass
@@ -255,7 +316,44 @@ class ImageV2:
                 raise ValueError(f"image {self.image_id}: points2D[{idx}] must be Point2DV2")
             norm_p2d.append(pt)
         self.points2D = norm_p2d
-        self.extensions = load_field_registry().validate_extensions_dict("images", self.extensions)
+        if not _is_trusted_decode():
+            self.extensions = active_field_registry().validate_extensions_dict(
+                "images", self.extensions
+            )
+
+    def revalidate(self, registry: FieldRegistry | None = None) -> None:
+        """Re-check all field invariants (catches post-construction in-place mutations)."""
+        reg = active_field_registry() if registry is None else registry
+        check_uint32(self.image_id, "image.image_id")
+        check_uint32(self.camera_id, "image.camera_id")
+        if not isinstance(self.name, str) or not self.name or "\x00" in self.name:
+            raise ValueError(f"image {self.image_id}: name must be a non-empty string without NUL")
+        if not isinstance(self.registered, bool):
+            raise ValueError(f"image {self.image_id}: registered must be bool")
+        if (self.qvec is None) != (self.tvec is None):
+            raise ValueError(
+                f"image {self.image_id}: qvec and tvec must either both be set or both be None"
+            )
+        if self.qvec is not None and self.tvec is not None:
+            _validate_unit_qvec(self.qvec, f"image[{self.image_id}].qvec")
+            _validate_vec3(self.tvec, f"image[{self.image_id}].tvec")
+        elif self.registered:
+            raise ValueError(
+                f"image {self.image_id}: registered=True requires pose (qvec and tvec); "
+                "set registered=False for an unregistered image without pose"
+            )
+        check_optional_int64_ns(self.time_ns, f"image[{self.image_id}].time_ns")
+        if self.point_map_id is not None:
+            check_uint32(self.point_map_id, f"image[{self.image_id}].point_map_id")
+        if self.ray_grid_id is not None:
+            _validate_ray_grid_id(self.ray_grid_id)
+        if not isinstance(self.points2D, list):
+            raise ValueError(f"image {self.image_id}: points2D must be a list")
+        for idx, pt in enumerate(self.points2D):
+            if not isinstance(pt, Point2DV2):
+                raise ValueError(f"image {self.image_id}: points2D[{idx}] must be Point2DV2")
+            pt.revalidate()
+        reg.validate_extensions_dict("images", self.extensions)
 
     @property
     def has_pose(self) -> bool:
@@ -309,9 +407,33 @@ class Point3DV2:
                 raise ValueError(f"point3D[{pid}].observations[{i}] must be ObservationRef")
             norm_obs.append(ref)
         self.observations = norm_obs
-        self.extensions = load_field_registry().validate_extensions_dict(
-            "points3D", self.extensions
-        )
+        if not _is_trusted_decode():
+            self.extensions = active_field_registry().validate_extensions_dict(
+                "points3D", self.extensions
+            )
+
+    def revalidate(self, registry: FieldRegistry | None = None) -> None:
+        """Re-check all field invariants (catches post-construction in-place mutations)."""
+        reg = active_field_registry() if registry is None else registry
+        pid = check_uint64(self.point3d_id, "point3D.point3d_id")
+        if pid == INVALID_POINT3D_ID:
+            raise ValueError("point3D.point3d_id cannot equal sentinel 2^64-1")
+        _validate_vec3(self.xyz, f"point3D[{pid}].xyz")
+        _validate_rgb(self.rgb, f"point3D[{pid}].rgb")
+        err = check_finite_float(self.error, f"point3D[{pid}].error")
+        if err < 0.0:
+            raise ValueError(f"point3D[{pid}].error must be >= 0, got {err}")
+        check_optional_int64_ns(self.time_ns, f"point3D[{pid}].time_ns")
+        if self.track_id is not None:
+            check_uint64(self.track_id, f"point3D[{pid}].track_id")
+        if not isinstance(self.observations, list):
+            raise ValueError(f"point3D[{pid}].observations must be a list")
+        for i, ref in enumerate(self.observations):
+            if not isinstance(ref, ObservationRef):
+                raise ValueError(f"point3D[{pid}].observations[{i}] must be ObservationRef")
+            check_uint32(ref.image_id, f"point3D[{pid}].observations[{i}].image_id")
+            check_uint32(ref.point2d_idx, f"point3D[{pid}].observations[{i}].point2d_idx")
+        reg.validate_extensions_dict("points3D", self.extensions)
 
 
 @dataclass
@@ -339,7 +461,22 @@ class TrackV2:
             seen.add(p)
             norm_pids.append(p)
         self.point3d_ids = norm_pids
-        self.extensions = load_field_registry().validate_extensions_dict("tracks", self.extensions)
+        if not _is_trusted_decode():
+            self.extensions = active_field_registry().validate_extensions_dict(
+                "tracks", self.extensions
+            )
+
+    def revalidate(self, registry: FieldRegistry | None = None) -> None:
+        """Re-check all field invariants (catches post-construction in-place mutations)."""
+        reg = active_field_registry() if registry is None else registry
+        check_uint64(self.track_id, "track.track_id")
+        if not isinstance(self.point3d_ids, list):
+            raise ValueError(f"track {self.track_id}: point3d_ids must be a list")
+        for i, pid in enumerate(self.point3d_ids):
+            p = check_uint64(pid, f"track[{self.track_id}].point3d_ids[{i}]")
+            if p == INVALID_POINT3D_ID:
+                raise ValueError("track member point3d_id cannot equal sentinel 2^64-1")
+        reg.validate_extensions_dict("tracks", self.extensions)
 
 
 @dataclass
@@ -396,6 +533,21 @@ class ManifestV2:
                 f"manifest.tables must define exactly {sorted(required_tables)}, "
                 f"got {self.tables!r}"
             )
+        norm_tables: dict[str, str] = {}
+        seen_paths: set[str] = set()
+        for k, rel in self.tables.items():
+            norm_rel = _validate_relpath(rel)
+            if norm_rel == "manifest.json":
+                raise ValueError(f"manifest.tables[{k!r}] cannot collide with 'manifest.json'")
+            if norm_rel in seen_paths:
+                raise ValueError(f"manifest.tables has duplicate/colliding table path {norm_rel!r}")
+            seen_paths.add(norm_rel)
+            norm_tables[k] = norm_rel
+        self.tables = norm_tables
+
+    def revalidate(self) -> None:
+        """Re-check all manifest invariants (catches post-construction in-place mutations)."""
+        self.__post_init__()
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = dict(self.extra)

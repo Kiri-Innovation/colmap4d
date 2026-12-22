@@ -30,6 +30,7 @@ import math
 import os
 import re
 import struct
+import tempfile
 import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -1155,6 +1156,24 @@ def load_ray_depth_manifests(model_dir: str | Path) -> RayDepthManifests:
     return RayDepthManifests(ray_grids=ray_grids, depth_maps=depth_maps, length_unit=unit)
 
 
+def _atomic_write_stream(path: Path, *, prefix: str, suffix: str, writer) -> Path:
+    if path.is_symlink():
+        raise ValueError(f"{path}: symlink is not allowed")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_tmp = tempfile.mkstemp(dir=path.parent, prefix=prefix, suffix=suffix)
+    tmp_path = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            writer(fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return path
+
+
 def write_ray_grids_manifest(
     model_dir: str | Path,
     ray_grids: Mapping[str, RayGridMeta],
@@ -1174,8 +1193,10 @@ def write_ray_grids_manifest(
         "ray_grids": {k: ray_grids[k].to_dict() for k in sorted(ray_grids)},
     }
     out = d / RAY_GRIDS_JSON
-    out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    return out
+    raw = (json.dumps(payload, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    return _atomic_write_stream(
+        out, prefix=".ray_grids.", suffix=".json.tmp", writer=lambda fh: fh.write(raw)
+    )
 
 
 def write_depth_maps_manifest(
@@ -1196,8 +1217,10 @@ def write_depth_maps_manifest(
         "depth_maps": {str(k): depth_maps[k].to_dict() for k in sorted(depth_maps)},
     }
     out = d / DEPTH_MAPS_JSON
-    out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    return out
+    raw = (json.dumps(payload, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    return _atomic_write_stream(
+        out, prefix=".depth_maps.", suffix=".json.tmp", writer=lambda fh: fh.write(raw)
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -1515,8 +1538,8 @@ def write_ray_grid_file(
         header_image_id,
     )
     out = Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("wb") as fh:
+
+    def _write(fh) -> None:
         fh.write(head)
         fh.write(id_bytes)
         if pad:
@@ -1526,7 +1549,66 @@ def write_ray_grid_file(
             fh.write(origins_arr.tobytes(order="C"))
         if mask_arr is not None:
             fh.write(mask_arr.astype(np.uint8, copy=False).tobytes(order="C"))
-    return out
+
+    return _atomic_write_stream(out, prefix=f".{out.stem}.", suffix=".c4ray.tmp", writer=_write)
+
+
+def rewrite_ray_grid_file_identity(
+    src_path: str | Path,
+    dst_path: str | Path,
+    *,
+    ray_grid_id: str,
+    binding: RayGridBinding,
+) -> RayGridHeader:
+    """Zero-dep, bit-exact copy of a ``.c4ray`` updating header ``ray_grid_id`` and ``binding``."""
+    _validate_ray_grid_id(ray_grid_id)
+    if not isinstance(binding, RayGridBinding):
+        raise ValueError("binding must be a RayGridBinding")
+    src = Path(src_path)
+    dst = Path(dst_path)
+    old = read_ray_grid_header(src)
+
+    id_bytes = ray_grid_id.encode("utf-8")
+    pad = _align8_pad(len(id_bytes))
+    flags = 0
+    if old.origin_mode == "per_pixel":
+        flags |= _RAY_FLAG_HAS_ORIGINS
+    if old.has_valid_mask:
+        flags |= _RAY_FLAG_HAS_VALID_MASK
+    if binding.scope == "image":
+        flags |= _RAY_FLAG_IMAGE_SCOPE
+    header_image_id = 0 if binding.scope == "camera" else int(binding.image_id or 0)
+
+    head = _HEADER_STRUCT.pack(
+        RAY_GRID_MAGIC,
+        RAY_GRID_FORMAT_VERSION,
+        flags,
+        _DTYPE_TO_CODE[old.dtype],
+        _RAY_ENC_TO_CODE[old.ray_encoding],
+        len(id_bytes),
+        old.width,
+        old.height,
+        binding.camera_id,
+        header_image_id,
+    )
+
+    def _write(fh) -> None:
+        fh.write(head)
+        fh.write(id_bytes)
+        if pad:
+            fh.write(b"\x00" * pad)
+        with src.open("rb") as src_fh:
+            src_fh.seek(old.data_offset)
+            remaining = old.expected_file_size - old.data_offset
+            while remaining > 0:
+                chunk = src_fh.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    raise ValueError(f"{src}: unexpected EOF while copying .c4ray payload")
+                fh.write(chunk)
+                remaining -= len(chunk)
+
+    _atomic_write_stream(dst, prefix=f".{dst.stem}.", suffix=".c4ray.tmp", writer=_write)
+    return read_ray_grid_header(dst)
 
 
 def read_ray_grid_file(
@@ -1639,8 +1721,8 @@ def write_depth_map_file(
         iid,
     )
     out = Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("wb") as fh:
+
+    def _write(fh) -> None:
         fh.write(head)
         fh.write(id_bytes)
         if pad:
@@ -1650,7 +1732,8 @@ def write_depth_map_file(
             fh.write(conf_arr.tobytes(order="C"))
         if mask_arr is not None:
             fh.write(mask_arr.astype(np.uint8, copy=False).tobytes(order="C"))
-    return out
+
+    return _atomic_write_stream(out, prefix=f".{out.stem}.", suffix=".c4dep.tmp", writer=_write)
 
 
 def read_depth_map_file(

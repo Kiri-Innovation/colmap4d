@@ -6,6 +6,7 @@
     "images": {
       "source_observation_id": {
         "type": "string",
+        "non_empty": true,
         "description": "Stable cross-segment observation identifier (camera x original capture instant)."
       },
       "dynamic_mask_path": {

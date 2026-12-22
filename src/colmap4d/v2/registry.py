@@ -16,6 +16,8 @@ import math
 import numbers
 import re
 import struct
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import resources
@@ -29,6 +31,11 @@ _VEC_TYPE_RE = re.compile(r"^(float32|float64)\[([1-9][0-9]*)\]$")
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
 _UINT64_MAX = (1 << 64) - 1
+
+_ACTIVE_REGISTRY: ContextVar[FieldRegistry | None] = ContextVar(
+    "colmap4d_v2_active_registry", default=None
+)
+_TRUSTED_DECODE: ContextVar[bool] = ContextVar("colmap4d_v2_trusted_decode", default=False)
 
 
 class ExtensionFieldError(ValueError):
@@ -54,6 +61,7 @@ class FieldSpec:
     path_kind: str | None = None
     frame: str | None = None
     unit: str | None = None
+    non_empty: bool = False
 
     @property
     def fixed_byte_size(self) -> int | None:
@@ -102,6 +110,8 @@ def validate_and_encode_extension(spec: FieldSpec, value: Any) -> bytes:
     if t == "string":
         if not isinstance(value, str):
             raise ExtensionTypeMismatchError(f"{ctx}: expected str, got {type(value).__name__}")
+        if spec.non_empty and not value.strip():
+            raise ExtensionTypeMismatchError(f"{ctx}: string must be non-empty")
         if spec.path_kind == "relative_posix":
             _validate_relative_posix_path(value, ctx)
         return value.encode("utf-8")
@@ -194,6 +204,8 @@ def decode_extension(spec: FieldSpec, raw: bytes) -> Any:
             text = raw.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ExtensionTypeMismatchError(f"{ctx}: invalid UTF-8 payload") from exc
+        if spec.non_empty and not text.strip():
+            raise ExtensionTypeMismatchError(f"{ctx}: string must be non-empty")
         if spec.path_kind == "relative_posix":
             _validate_relative_posix_path(text, ctx)
         return text
@@ -314,6 +326,42 @@ def load_field_registry() -> FieldRegistry:
                 path_kind=cfg.get("path_kind"),
                 frame=cfg.get("frame"),
                 unit=cfg.get("unit"),
+                non_empty=bool(cfg.get("non_empty", False)),
             )
         parsed[table] = t_specs
     return FieldRegistry(parsed)
+
+
+def active_field_registry() -> FieldRegistry:
+    """Return the active context ``FieldRegistry``, defaulting to built-in ``fields.json``."""
+    reg = _ACTIVE_REGISTRY.get()
+    return load_field_registry() if reg is None else reg
+
+
+@contextmanager
+def use_field_registry(registry: FieldRegistry | None):
+    """Temporarily bind ``registry`` as active for record construction/decoding in this context."""
+    if registry is None:
+        yield active_field_registry()
+        return
+    token = _ACTIVE_REGISTRY.set(registry)
+    try:
+        yield registry
+    finally:
+        _ACTIVE_REGISTRY.reset(token)
+
+
+@contextmanager
+def _trusted_decode_context(registry: FieldRegistry | None = None):
+    reg_token = _ACTIVE_REGISTRY.set(registry) if registry is not None else None
+    dec_token = _TRUSTED_DECODE.set(True)
+    try:
+        yield
+    finally:
+        _TRUSTED_DECODE.reset(dec_token)
+        if reg_token is not None:
+            _ACTIVE_REGISTRY.reset(reg_token)
+
+
+def _is_trusted_decode() -> bool:
+    return _TRUSTED_DECODE.get()

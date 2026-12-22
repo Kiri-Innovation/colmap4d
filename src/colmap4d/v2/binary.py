@@ -26,18 +26,22 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
+import shutil
 import struct
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from colmap4d.colmap_io import _MODEL_ID_TO_NAME, _MODEL_NAME_TO_ID
+from colmap4d.colmap_io import _MODEL_ID_TO_NAME, _MODEL_NAME_TO_ID, _gc_paused
 from colmap4d.ray_depth import _align8_pad, _resolve_safe_path
 from colmap4d.v2.registry import (
     ExtensionTypeMismatchError,
     FieldRegistry,
     FieldSpec,
+    _trusted_decode_context,
     decode_extension,
     load_field_registry,
     validate_and_encode_extension,
@@ -55,6 +59,8 @@ from colmap4d.v2.schema import (
     Point2DV2,
     Point3DV2,
     TrackV2,
+    check_uint32,
+    check_uint64,
 )
 
 MANIFEST_JSON = "manifest.json"
@@ -120,6 +126,13 @@ _LEGACY_MARKERS = (
     "time_meta.json",
     "point_maps.json",
     "depth_maps.json",
+    "ray_grids.json",
+    "rigs.bin",
+    "rigs.txt",
+    "frames.bin",
+    "frames.txt",
+    "groups.bin",
+    "groups.txt",
 )
 
 
@@ -149,6 +162,20 @@ class TableFileHeader:
     skipped_unregistered_fields: tuple[str, ...]
 
 
+def _fsync_dir(path: Path) -> None:
+    """Best-effort POSIX directory fsync for rename durability."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def _atomic_write_bytes(path: Path, data: bytes) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
@@ -165,6 +192,73 @@ def _atomic_write_bytes(path: Path, data: bytes) -> Path:
         tmp_path.unlink(missing_ok=True)
         raise
     return path
+
+
+def _atomic_write_chunks(path: Path, chunks: list[bytes | bytearray | memoryview]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise ValueError(f"{path}: symlink is not allowed")
+    fd, raw_tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            for chunk in chunks:
+                if chunk:
+                    fh.write(chunk)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+@contextmanager
+def staged_v2_directory(model_dir: str | Path, *, overwrite: bool = False):
+    """Stage a complete ``colmap4d.v2`` directory in a sibling temp dir, then commit.
+
+    Durability / atomicity semantics (honest POSIX behavior):
+    - All tables, ``manifest.json``, and any sidecars are written completely inside a
+      sibling staging directory on the same filesystem first. If ANY write or validation
+      fails inside the ``with`` block, the staging directory is deleted and ``model_dir``
+      is untouched (never torn, never poisoned on retry).
+    - **Fresh target** (``not d.exists()``): committed via a single ``os.rename(stage, d)``,
+      which is atomic on POSIX.
+    - **Existing target** (empty dir or existing v2 dir with ``overwrite=True``): POSIX
+      ``rename()`` cannot atomically replace a non-empty directory in one syscall. Commit
+      moves ``d`` -> sibling backup dir, moves ``stage`` -> ``d``, rolls back ``backup`` ->
+      ``d`` if the second rename fails, and deletes the backup after commit.
+    """
+    d = guard_directory_for_v2_write(model_dir, overwrite=overwrite)
+    d.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(dir=d.parent, prefix=f".{d.name}.v2stage."))
+    committed = False
+    try:
+        yield stage_dir
+        _fsync_dir(stage_dir)
+        if not d.exists():
+            os.rename(stage_dir, d)
+            committed = True
+            _fsync_dir(d.parent)
+        else:
+            backup_dir = d.parent / f".{d.name}.v2backup.{secrets.token_hex(6)}"
+            os.rename(d, backup_dir)
+            try:
+                os.rename(stage_dir, d)
+                committed = True
+            except BaseException:
+                # Roll back original directory before propagating the failure.
+                try:
+                    os.rename(backup_dir, d)
+                except OSError:
+                    pass
+                raise
+            _fsync_dir(d.parent)
+            shutil.rmtree(backup_dir, ignore_errors=True)
+    finally:
+        if not committed:
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _load_json_strict(text: str, path: Path) -> Any:
@@ -198,15 +292,17 @@ def is_v2_model_dir(model_dir: str | Path) -> bool:
 
 
 def guard_directory_for_v2_write(model_dir: str | Path, *, overwrite: bool = False) -> Path:
-    """Ensure writing a v2 model will NEVER overwrite a legacy COLMAP or colmap4d v1 directory."""
+    """Ensure writing a v2 model will NEVER overwrite a legacy COLMAP/v1 or unknown directory."""
     d = Path(model_dir)
+    if d.is_symlink():
+        raise ValueError(f"{d}: symlink target directory is not allowed")
     if d.exists() and not d.is_dir():
         raise ValueError(f"{d}: target path is not a directory")
     if not d.exists():
         return d
 
     manifest_path = d / MANIFEST_JSON
-    if manifest_path.exists():
+    if manifest_path.exists() or manifest_path.is_symlink():
         if not is_v2_model_dir(d):
             raise LegacyDirectoryOverwriteError(
                 f"{d}: existing manifest.json is not colmap4d.v2; refusing to overwrite"
@@ -217,11 +313,18 @@ def guard_directory_for_v2_write(model_dir: str | Path, *, overwrite: bool = Fal
             )
         return d
 
-    legacy_found = [name for name in _LEGACY_MARKERS if (d / name).exists()]
+    legacy_found = [
+        name for name in _LEGACY_MARKERS if (d / name).exists() or (d / name).is_symlink()
+    ]
     if legacy_found:
         raise LegacyDirectoryOverwriteError(
             f"{d}: refuses to overwrite legacy COLMAP/colmap4d v1 directory "
             f"(found {legacy_found[:4]}); write colmap4d.v2 to a new directory"
+        )
+    if any(d.iterdir()):
+        raise FileExistsError(
+            f"{d}: target directory is non-empty and not a colmap4d.v2 model; "
+            "write colmap4d.v2 to a new or empty directory"
         )
     return d
 
@@ -873,10 +976,10 @@ def write_table_file(
         payload_offset,
         total_size,
     )
-    full_bytes = (
-        file_head + schema_bytes + (b"\x00" * schema_pad) + bytes(index_buf) + bytes(payload_buf)
+    out_path = _atomic_write_chunks(
+        Path(path),
+        [file_head, schema_bytes, b"\x00" * schema_pad, index_buf, payload_buf],
     )
-    out_path = _atomic_write_bytes(Path(path), full_bytes)
     return read_table_header(out_path, table, registry=reg)
 
 
@@ -901,24 +1004,25 @@ def read_table_file(
     prev_id: int | None = None
     prev_end = header.payload_offset
     idx_off = header.index_offset
-    for i in range(header.record_count):
-        rid, rec_off, rec_len = _INDEX_ENTRY.unpack_from(raw, idx_off)
-        idx_off += _INDEX_ENTRY.size
-        if prev_id is not None and rid <= prev_id:
-            raise ValueError(
-                f"{p}: index record IDs must be strictly ascending (got {rid} after {prev_id})"
-            )
-        if rec_off < header.payload_offset or rec_off + rec_len > header.file_size:
-            raise ValueError(
-                f"{p}: index entry {i} (id={rid}) out of payload bounds "
-                f"({rec_off}..{rec_off + rec_len}, file_size={header.file_size})"
-            )
-        if rec_off < prev_end:
-            raise ValueError(f"{p}: overlapping payload entry {i} (id={rid})")
-        rec_bytes = raw[rec_off : rec_off + rec_len]
-        records[rid] = decoder(rec_bytes, rid, fid_map, f"{p}[id={rid}]")
-        prev_id = rid
-        prev_end = rec_off + rec_len
+    with _gc_paused(), _trusted_decode_context(reg):
+        for i in range(header.record_count):
+            rid, rec_off, rec_len = _INDEX_ENTRY.unpack_from(raw, idx_off)
+            idx_off += _INDEX_ENTRY.size
+            if prev_id is not None and rid <= prev_id:
+                raise ValueError(
+                    f"{p}: index record IDs must be strictly ascending (got {rid} after {prev_id})"
+                )
+            if rec_off < header.payload_offset or rec_off + rec_len > header.file_size:
+                raise ValueError(
+                    f"{p}: index entry {i} (id={rid}) out of payload bounds "
+                    f"({rec_off}..{rec_off + rec_len}, file_size={header.file_size})"
+                )
+            if rec_off < prev_end:
+                raise ValueError(f"{p}: overlapping payload entry {i} (id={rid})")
+            rec_bytes = raw[rec_off : rec_off + rec_len]
+            records[rid] = decoder(rec_bytes, rid, fid_map, f"{p}[id={rid}]")
+            prev_id = rid
+            prev_end = rec_off + rec_len
 
     if prev_end != header.file_size:
         raise ValueError(
@@ -969,22 +1073,28 @@ class TableRandomAccessReader:
             raise ValueError(f"{self.path}: truncated index entry {idx}")
         return _INDEX_ENTRY.unpack(raw)
 
+    def _validate_id(self, record_id: int) -> int:
+        if _ID_TYPES[self.table] == "uint32":
+            return check_uint32(record_id, f"{self.table}.record_id")
+        return check_uint64(record_id, f"{self.table}.record_id")
+
     def _locate(self, record_id: int) -> tuple[int, int] | None:
+        rid_key = self._validate_id(record_id)
         lo = 0
         hi = self.header.record_count - 1
         while lo <= hi:
             mid = (lo + hi) // 2
             rid, rec_off, rec_len = self._read_index_at(mid)
-            if rid == record_id:
+            if rid == rid_key:
                 if (
                     rec_off < self.header.payload_offset
                     or rec_off + rec_len > self.header.file_size
                 ):
                     raise ValueError(
-                        f"{self.path}: index entry for id={record_id} out of payload bounds"
+                        f"{self.path}: index entry for id={rid_key} out of payload bounds"
                     )
                 return rec_off, rec_len
-            if rid < record_id:
+            if rid < rid_key:
                 lo = mid + 1
             else:
                 hi = mid - 1
@@ -995,15 +1105,17 @@ class TableRandomAccessReader:
 
     def get(self, record_id: int) -> Any | None:
         """Read ONE record by ID via ``O(log N)`` disk binary search + single ``seek``."""
-        loc = self._locate(record_id)
+        rid_key = self._validate_id(record_id)
+        loc = self._locate(rid_key)
         if loc is None:
             return None
         rec_off, rec_len = loc
         self._fh.seek(rec_off)
         rec_bytes = self._fh.read(rec_len)
         if len(rec_bytes) != rec_len:
-            raise ValueError(f"{self.path}: truncated payload for id={record_id}")
-        return self._decoder(rec_bytes, record_id, self._fid_map, f"{self.path}[id={record_id}]")
+            raise ValueError(f"{self.path}: truncated payload for id={rid_key}")
+        with _trusted_decode_context(self._registry):
+            return self._decoder(rec_bytes, rid_key, self._fid_map, f"{self.path}[id={rid_key}]")
 
     def read_ids(self) -> list[int]:
         """Read only the sorted record IDs from the index without touching record payloads."""

@@ -33,12 +33,27 @@ A `colmap4d.v2` model directory contains:
 - Readers MUST require `manifest.json` with `"format": "colmap4d.v2"` and `"format_version": 2`,
   and MUST verify every table's 8-byte v2 magic before decoding. Legacy COLMAP / v1 directories
   MUST be rejected with `FormatMismatchError` (use `import_from_v1` / `import_from_colmap`).
-- Writers MUST refuse to overwrite any existing directory containing legacy COLMAP or v1
-  sidecar files (`cameras.*`, `images.*`, `points3D.*`, `times.*`, `points_t.*`,
-  `time_meta.json`, legacy `point_maps.json` / `depth_maps.json`) without a `colmap4d.v2`
-  `manifest.json` (`LegacyDirectoryOverwriteError`).
+- Writers MUST refuse to overwrite any existing symlink target, non-empty non-v2 directory,
+  or directory containing legacy COLMAP or v1 sidecar files (`cameras.*`, `images.*`,
+  `points3D.*`, `times.*`, `points_t.*`, `time_meta.json`, `rigs.*`, `frames.*`, `groups.*`,
+  `ray_grids.json`, legacy `point_maps.json` / `depth_maps.json`) without a `colmap4d.v2`
+  `manifest.json` (`LegacyDirectoryOverwriteError` / `FileExistsError`).
+- **Directory commit & durability semantics (honest POSIX behavior):**
+  Writers stage all 4 binary tables, `manifest.json`, and any directory-level sidecars inside
+  a sibling temporary staging directory on the same filesystem with per-file `fsync` before
+  commit:
+  - *Fresh target directory*: committed via a single `os.rename(stage, target)` (atomic on
+    POSIX; any failure before rename cleans up the stage and leaves no partial/poisoned target).
+  - *Overwriting an existing v2 directory (`overwrite=True`)*: POSIX `rename()` cannot
+    atomically replace a non-empty directory in a single syscall; the SDK moves `target` to a
+    sibling backup directory, renames `stage` to `target` (rolling back `backup -> target` on
+    rename failure), and deletes the backup after commit. Sudden power loss between the two
+    renames can leave the prior state recoverable in the sibling `.v2backup.*` directory.
 - Optional `PointMap` sidecars supply dense geometry and cross-segment alignment only and MAY
   be stripped cleanly (`strip_point_maps`), leaving `Point3D` + `Track` self-contained.
+- Directory-level structural operations (`crop_v2_dir`, `renumber_v2_dir`, `merge_v2_dirs`)
+  synchronize `.c4pm` / `.c4ray` binary headers, manifests, and on-disk `dynamic_mask_path`
+  files with remapped IDs inside the same staged commit.
 
 ---
 
@@ -66,8 +81,12 @@ Strict RFC 8259 UTF-8 JSON (no `NaN`/`Infinity`, no duplicate keys):
 
 - `time_unit` MUST be `"ns"`.
 - `clock_domain` and `time_convention` follow colmap4d v1.0 Part I.B/I.C semantics: `null`
-  denotes undeclared relative time within the single model (MUST NOT be merged across distinct
-  clock domains).
+  denotes undeclared relative time within the single model. Merging two or more timed models
+  requires identical declared `clock_domain`, `time_convention`, `length_unit`, and
+  `meters_per_unit` (undeclared `clock_domain = null` timed models MUST NOT be merged across
+  models).
+- `tables` MUST define all four keys (`cameras`, `images`, `points3D`, `tracks`) with distinct
+  safe relative POSIX paths not colliding with `manifest.json`.
 - `t0_ns` is **derived, never stored**: `min` over all non-`None` timestamps in `images` and
   `points3D` (`None` when no record carries a timestamp; NEVER defaults to `0`).
 

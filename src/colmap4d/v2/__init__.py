@@ -18,12 +18,14 @@ from colmap4d.v2.binary import (
     read_manifest,
     read_table_file,
     read_table_header,
+    staged_v2_directory,
     write_manifest,
     write_table_file,
 )
 from colmap4d.v2.convert import (
     import_from_colmap,
     import_from_v1,
+    import_v1_dir_to_v2,
     strip_point_maps,
 )
 from colmap4d.v2.model import (
@@ -35,8 +37,11 @@ from colmap4d.v2.model import (
 )
 from colmap4d.v2.ops import (
     IdRemap,
+    crop_v2_dir,
     crop_v2_model,
+    merge_v2_dirs,
     merge_v2_models,
+    renumber_v2_dir,
     renumber_v2_model,
 )
 from colmap4d.v2.registry import (
@@ -48,7 +53,9 @@ from colmap4d.v2.registry import (
     FieldRegistry,
     FieldSpec,
     UnregisteredFieldError,
+    active_field_registry,
     load_field_registry,
+    use_field_registry,
 )
 from colmap4d.v2.schema import (
     CAMERA_INTRINSICS_KINDS,
@@ -103,11 +110,15 @@ __all__ = [
     "TableRandomAccessReader",
     "TrackV2",
     "UnregisteredFieldError",
+    "active_field_registry",
+    "crop_v2_dir",
     "crop_v2_model",
     "import_from_colmap",
     "import_from_v1",
+    "import_v1_dir_to_v2",
     "is_v2_model_dir",
     "load_field_registry",
+    "merge_v2_dirs",
     "merge_v2_models",
     "open_v2_table",
     "read_manifest",
@@ -115,8 +126,11 @@ __all__ = [
     "read_table_header",
     "read_v2_model",
     "read_v2_track_points",
+    "renumber_v2_dir",
     "renumber_v2_model",
+    "staged_v2_directory",
     "strip_point_maps",
+    "use_field_registry",
     "validate_v2_dir",
     "validate_v2_model",
     "write_manifest",
