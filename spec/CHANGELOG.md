@@ -6,6 +6,18 @@ README "Versioning" section). Each entry is tagged by category:
 - **clarification** — wording/structure only; no conformant behavior changes.
 - **normative change** — changes an obligation or behavior (a conformant reader/writer may need updating).
 
+## v2.0-draft — native 4D sparse model (`colmap4d.v2`, experimental draft)
+
+- **[normative change]** Added independent **`colmap4d.v2`** format draft in
+  [`spec/colmap4d-v2.0-draft.md`](colmap4d-v2.0-draft.md): `manifest.json` + self-describing
+  random-access binary tables (`cameras.bin`, `images.bin`, `points3D.bin`, `tracks.bin`) with
+  explicit magics/length bounds, parametric or explicit `RayGrid` cameras, unregistered images
+  with optional pose, independent `int64` ns `Point3D` timestamps, materialized bidirectional
+  `Point2D <-> Point3D` and `Point3D <-> Track` reciprocity (non-decreasing track timestamps
+  allowing ties and gaps), built-in `colmap4d/v2/fields.json` extension registry
+  (`Image.source_observation_id`, `Image.dynamic_mask_path`, `Point3D.velocity`), and v1/COLMAP
+  importers. **Frozen v1.0 (`spec/colmap4d-v1.0.md`) and `conformance/golden/**` are unchanged.**
+
 ## Optional extensions (additive to frozen v1.0)
 
 - **[additive optional extension]** **`ray_grid` + `depth_map` (v1)** in

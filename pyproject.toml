@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "colmap4d"
-version = "1.1.0.dev0"
+version = "2.0.0.dev0"
 description = "Standard COLMAP sparse model + per-image and per-point timestamps (x, y, z, t)."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -41,6 +41,9 @@ Changelog = "https://github.com/Kiri-Innovation/colmap4d/blob/main/spec/CHANGELO
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"colmap4d.v2" = ["fields.json"]
 
 [tool.pytest.ini_options]
 # src layout + conformance tests live outside the package.

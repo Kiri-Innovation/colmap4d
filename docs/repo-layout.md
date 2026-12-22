@@ -17,6 +17,7 @@ src/colmap4d/  reference implementation
   groups.py      greedy-window and fixed-grid pseudo-frame grouping
   point_map.py   unified experimental point_map (.c4pm + point_maps.json v2) & legacy v0 reader
   ray_depth.py   additive ray_grid (.c4ray) + legacy depth_map (.c4dep) SDK (optional NumPy)
+  v2/            colmap4d.v2 native 4D sparse model SDK (manifest, binary tables, fields.json)
 conformance/   hand-authored golden models + tests (the executable spec)
 scripts/       companion tools (assemble_images.py — lay out images by model NAME)
 skills/        the colmap4d agent skill (SKILL.md)
