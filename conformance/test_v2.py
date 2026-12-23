@@ -752,6 +752,7 @@ def test_import_from_v1_and_plain_colmap(tmp_path):
 
 
 def test_v2_example_script_runs():
+    pytest.importorskip("numpy")
     proc = subprocess.run(
         [sys.executable, str(EXAMPLE_SCRIPT)],
         check=False,

@@ -11,9 +11,10 @@ import json
 import math
 import random
 import struct
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Literal
+from typing import Any, Literal
 
 from colmap4d.colmap_io import (
     _MODEL_NAME_TO_ID,
@@ -114,12 +115,16 @@ class PreviewFiles:
 
 
 def _v2_root(path: str | Path) -> Path | None:
-    """Return the ``colmap4d.v2`` model directory if ``path`` points to one (or its legacy sparse/0 alias)."""
+    """Return the ``colmap4d.v2`` dir if ``path`` points to one (or its legacy sparse/0 alias)."""
     root = Path(path)
     if is_v2_model_dir(root):
         return root
     if not root.exists():
-        if root.name == "0" and root.parent.name == "sparse" and is_v2_model_dir(root.parent.parent):
+        if (
+            root.name == "0"
+            and root.parent.name == "sparse"
+            and is_v2_model_dir(root.parent.parent)
+        ):
             return root.parent.parent
         if root.name == "sparse" and is_v2_model_dir(root.parent):
             return root.parent
@@ -477,9 +482,7 @@ def _read_v2_camera_page(v2_root: Path, *, offset: int, limit: int) -> CameraPag
             sid = im_v2.sensor_id
             if sid is not None:
                 if not has_sensors_table or sid not in sensors_v2:
-                    raise ValueError(
-                        f"image {im_v2.image_id} references missing sensor_id {sid}"
-                    )
+                    raise ValueError(f"image {im_v2.image_id} references missing sensor_id {sid}")
                 attributed_count += 1
                 sensor_image_counts[sid] = sensor_image_counts.get(sid, 0) + 1
                 sname = sensors_v2[sid].name
@@ -639,9 +642,7 @@ def read_camera_page(path: str | Path, *, offset: int = 0, limit: int = 100_000)
     v1_meta["attributed_image_count"] = 0
     v1_meta["unattributed_image_count"] = len(images)
     v1_meta["time_range_ns"] = [min(v1_times), max(v1_times)] if v1_times else None
-    v1_meta["time_range_ns_str"] = (
-        [str(min(v1_times)), str(max(v1_times))] if v1_times else None
-    )
+    v1_meta["time_range_ns_str"] = [str(min(v1_times)), str(max(v1_times))] if v1_times else None
     v1_meta["observations"] = v1_obs
     return CameraPage(
         cameras,
@@ -914,7 +915,7 @@ def preview_tracks(
     seed: int = 0,
     gap_multiplier: float = 3.0,
 ) -> TrackPreviewResult:
-    """Build bounded, time-ordered 3D track polylines strictly from ``tracks.bin`` + ``points3D.bin``.
+    """Build bounded, time-ordered 3D track polylines from ``tracks.bin`` + ``points3D.bin``.
 
     - Models without ``colmap4d.v2`` tracks (legacy v1 or empty ``tracks.bin``) safely return
       an empty valid ``tracks_preview.bin``.
@@ -926,7 +927,11 @@ def preview_tracks(
     _bounds(0, budget)
     if not isinstance(seed, int) or isinstance(seed, bool):
         raise ValueError("seed must be an integer")
-    if not isinstance(gap_multiplier, (int, float)) or isinstance(gap_multiplier, bool) or gap_multiplier <= 0:
+    if (
+        not isinstance(gap_multiplier, (int, float))
+        or isinstance(gap_multiplier, bool)
+        or gap_multiplier <= 0
+    ):
         raise ValueError("gap_multiplier must be a positive number")
 
     v2 = _v2_root(path)
@@ -1026,7 +1031,9 @@ def preview_tracks(
 
     missing_point_refs = 0
     untimed_points_skipped = 0
-    resolved_tracks: list[tuple[int, tuple[int, int, int], list[tuple[int, int, float, float, float]]]] = []
+    resolved_tracks: list[
+        tuple[int, tuple[int, int, int], list[tuple[int, int, float, float, float]]]
+    ] = []
     pos_dts: list[int] = []
 
     for tid in selected_tids:
@@ -1066,7 +1073,7 @@ def preview_tracks(
                 pos_dts.append(dt)
         resolved_tracks.append((int(tid), avg_rgb, verts))
 
-    # Derive adaptive occlusion gap threshold from actual track temporal cadence (p95 * gap_multiplier).
+    # Derive adaptive occlusion gap threshold from actual track cadence (p95 * gap_multiplier).
     gap_threshold_ns = 0
     if pos_dts:
         pos_dts.sort()

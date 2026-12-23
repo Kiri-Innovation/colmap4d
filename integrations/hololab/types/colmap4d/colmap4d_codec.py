@@ -117,7 +117,11 @@ class Colmap4DModel(Colmap4D):
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError(f"colmap4d manifest.json must be a JSON object: {manifest_path}")
-        if data.get("format") != "colmap4d.v2" or type(data.get("format_version")) is not int or data.get("format_version") != 2:
+        if (
+            data.get("format") != "colmap4d.v2"
+            or type(data.get("format_version")) is not int
+            or data.get("format_version") != 2
+        ):
             raise ValueError(
                 f"Expected colmap4d.v2 format_version=2, got format={data.get('format')!r} "
                 f"version={data.get('format_version')!r}"
@@ -134,7 +138,9 @@ class Colmap4DModel(Colmap4D):
                 raw = fh.read(_FILE_HEADER.size)
             if len(raw) != _FILE_HEADER.size:
                 raise ValueError(f"Truncated colmap4d v2 table header: {table_path}")
-            magic, ver, flags, hdr_size, _rec_cnt, _so, _ss, _io, _po, decl_size = _FILE_HEADER.unpack(raw)
+            magic, ver, flags, hdr_size, _rec_cnt, _so, _ss, _io, _po, decl_size = (
+                _FILE_HEADER.unpack(raw)
+            )
             if magic != expected_magic or ver != 2 or flags != 0 or hdr_size != _FILE_HEADER.size:
                 raise ValueError(
                     f"Invalid colmap4d v2 header in {table_path}: "

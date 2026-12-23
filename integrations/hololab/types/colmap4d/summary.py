@@ -112,7 +112,9 @@ def _summary_v2(path: Path, manifest: dict) -> dict:
 
     has_point_maps = (path / "point_maps").is_dir() and any((path / "point_maps").iterdir())
     has_ray_grids = (path / "ray_grids").is_dir() and any((path / "ray_grids").iterdir())
-    has_dynamic_masks = (path / "dynamic_masks").is_dir() and any((path / "dynamic_masks").iterdir())
+    has_dynamic_masks = (path / "dynamic_masks").is_dir() and any(
+        (path / "dynamic_masks").iterdir()
+    )
 
     stitch_meta = _get_meta(manifest, "pi4_segment_stitch")
     track_meta = _get_meta(manifest, "pi4_segment_track")

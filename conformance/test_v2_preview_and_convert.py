@@ -1,4 +1,4 @@
-"""Tests for colmap4d.preview v2 support, canonical colmap4d@0.4.0 summary/codec, and v1->v2 converter."""
+"""Tests for colmap4d.preview v2 support, colmap4d@0.4.0/0.5.0 summary/codec, and converter."""
 
 from __future__ import annotations
 
@@ -255,10 +255,7 @@ def test_summary_and_v1_to_v2_converter(tmp_path: Path):
         conv_mod.convert_v1_to_v2(v2_out, tmp_path / "dup_v2")
 
 
-def test_five_table_sensors_custom_paths_zero_id_duplicate_alias_and_codec(tmp_path: Path):
-    """Verify 5-table v2 with custom manifest.tables paths, sensor_id=0, duplicate aliases,
-    unnamed sensor, unattributed image, intrinsics != sensors count, and exact int64 time_ns_str."""
-    root = tmp_path / "v2_five_table_custom"
+def _make_five_table_custom_v2(root: Path) -> tuple[Path, int, int]:
     m = ModelV2(
         manifest=ManifestV2(
             clock_domain="rig_clock",
@@ -291,11 +288,34 @@ def test_five_table_sensors_custom_paths_zero_id_duplicate_alias_and_codec(tmp_p
     # 4 unposed images: two from sensor 0 with different camera_ids, one from sensor 7, one unknown
     t_exact_0 = 1796885594299494813
     t_exact_1 = 1796885594299494899
-    m.add_image(ImageV2(image_id=10, camera_id=1, name="a.jpg", registered=False, time_ns=t_exact_0, sensor_id=0))
-    m.add_image(ImageV2(image_id=11, camera_id=2, name="b.jpg", registered=False, time_ns=t_exact_1, sensor_id=0))
-    m.add_image(ImageV2(image_id=12, camera_id=3, name="c.jpg", registered=False, time_ns=t_exact_1, sensor_id=7))
-    m.add_image(ImageV2(image_id=13, camera_id=4, name="d.jpg", registered=False, time_ns=None, sensor_id=None))
+    m.add_image(
+        ImageV2(
+            image_id=10, camera_id=1, name="a.jpg", registered=False, time_ns=t_exact_0, sensor_id=0
+        )
+    )
+    m.add_image(
+        ImageV2(
+            image_id=11, camera_id=2, name="b.jpg", registered=False, time_ns=t_exact_1, sensor_id=0
+        )
+    )
+    m.add_image(
+        ImageV2(
+            image_id=12, camera_id=3, name="c.jpg", registered=False, time_ns=t_exact_1, sensor_id=7
+        )
+    )
+    m.add_image(
+        ImageV2(
+            image_id=13, camera_id=4, name="d.jpg", registered=False, time_ns=None, sensor_id=None
+        )
+    )
     write_v2_model(root, m)
+    return root, t_exact_0, t_exact_1
+
+
+def test_five_table_sensors_custom_paths_zero_id_duplicate_alias_and_summary(tmp_path: Path):
+    """Verify 5-table v2 with custom manifest.tables paths, sensor_id=0, duplicate aliases,
+    unnamed sensor, unattributed image, intrinsics != sensors count, and exact int64 time_ns_str."""
+    root, t_exact_0, t_exact_1 = _make_five_table_custom_v2(tmp_path / "v2_five_table_custom")
 
     # 1. preview.inspect_components respects custom paths & reports sensors_count != cameras_count
     info = preview.inspect_components(root)
@@ -308,7 +328,7 @@ def test_five_table_sensors_custom_paths_zero_id_duplicate_alias_and_codec(tmp_p
     assert "meta/stations.bin" in info.files
     assert "tables/cam_cal.bin" in info.files
 
-    # 2. preview_files(part="cameras") preserves sensor_id=0, duplicate alias, unknown, exact ns strings
+    # 2. preview_files(part="cameras") preserves sensor_id=0, dup alias, unknown, exact ns strings
     cams = preview.preview_files(root, part="cameras")
     meta = json.loads(cams.files["time_meta.json"].decode("utf-8"))
     assert meta["has_sensors_table"] is True
@@ -332,7 +352,7 @@ def test_five_table_sensors_custom_paths_zero_id_duplicate_alias_and_codec(tmp_p
     assert by_img_id[13]["sensor_name"] is None
     assert by_img_id[13]["time_ns_str"] is None
 
-    # 3. Type Pack summary.py & colmap4d_codec.py support custom paths + 5 tables + 4 tables
+    # 3. Type Pack summary.py supports custom paths + 5 tables + 4 tables
     summary_mod = _load_module(
         "colmap4d_summary_5t",
         _REPO_ROOT / "integrations" / "hololab" / "types" / "colmap4d" / "summary.py",
@@ -352,7 +372,12 @@ def test_five_table_sensors_custom_paths_zero_id_duplicate_alias_and_codec(tmp_p
     assert s4["fields"]["sensors"] is None
     assert s4["fields"]["cameras"] == 1
 
-    # Validate Colmap4DModel codec on both 5-table custom-path and 4-table v2
+
+def test_five_table_sensors_colmap4d_codec(tmp_path: Path):
+    """Validate optional HoloLab Colmap4DModel codec on 5-table custom-path and 4-table v2."""
+    pytest.importorskip("hololab.typed_values")
+    root, _, _ = _make_five_table_custom_v2(tmp_path / "v2_five_table_codec")
+    four_table = _make_posed_v2(tmp_path / "v2_four_table_codec")
     codec_mod = _load_module(
         "colmap4d_codec_5t",
         _REPO_ROOT / "integrations" / "hololab" / "types" / "colmap4d" / "colmap4d_codec.py",
@@ -443,7 +468,9 @@ def test_preview_tracks_real_track_identity_gaps_untimed_and_whole_track_samplin
         (105, (9.0, 9.0, 9.0), (200, 100, 50), None),
     ]
     for pid, xyz, rgb, t_ns in pts_t10:
-        m.add_point3d(Point3DV2(point3d_id=pid, xyz=xyz, rgb=rgb, error=0.1, time_ns=t_ns, track_id=10))
+        m.add_point3d(
+            Point3DV2(point3d_id=pid, xyz=xyz, rgb=rgb, error=0.1, time_ns=t_ns, track_id=10)
+        )
     m.tracks[10] = TrackV2(track_id=10, point3d_ids=(102, 101, 104, 103, 105, 9999))
 
     # Track 20: 4 contiguous points with 10 ms spacing
