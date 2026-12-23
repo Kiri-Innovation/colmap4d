@@ -36,6 +36,10 @@ _U64 = struct.Struct("<Q")
 _CAMERA_HEAD = struct.Struct("<IIQQ")
 _IMAGE = struct.Struct("<IdddddddI")
 _POINT = struct.Struct("<QdddBBBdQ")
+_TRACK_PREVIEW_MAGIC = b"C4TP0001"
+_TRACK_PREVIEW_HEADER = struct.Struct("<8sIIIIQQqII")
+_TRACK_RUN_HEAD = struct.Struct("<QIBBBB")
+_TRACK_VERTEX = struct.Struct("<fffq")
 _MAX_SMALL = 16 * 1024 * 1024
 _V2_MAGICS = (
     b"C4V2CAM\x00",
@@ -850,10 +854,281 @@ def _camera_bounds(images: dict[int, Image]) -> dict | None:
     return {"center": center, "radius": radius}
 
 
+@dataclass
+class TrackPreviewResult:
+    """Bounded authoritative track polyline preview derived from ``tracks.bin`` + ``points3D.bin``.
+
+    Tracks are NEVER reconstructed from sampled display points and NEVER linked across
+    different ``track_id``s. Missing point references and untimed points are omitted
+    honestly; occlusion/large time gaps split a track into contiguous sub-runs.
+    """
+
+    files: dict[str, bytes]
+    total_tracks: int
+    shown_tracks: int
+    segment_run_count: int
+    total_vertices: int
+    shown_vertices: int
+    gap_threshold_ns: int
+    broken_gap_count: int
+    missing_point_refs: int
+    untimed_points_skipped: int
+    sampled: bool
+
+
+def _encode_tracks_preview_bin(
+    *,
+    total_tracks: int,
+    shown_tracks: int,
+    total_vertices: int,
+    shown_vertices: int,
+    gap_threshold_ns: int,
+    broken_gap_count: int,
+    runs: list[tuple[int, tuple[int, int, int], list[tuple[float, float, float, int]]]],
+) -> bytes:
+    parts = [
+        _TRACK_PREVIEW_HEADER.pack(
+            _TRACK_PREVIEW_MAGIC,
+            0,
+            total_tracks,
+            shown_tracks,
+            len(runs),
+            total_vertices,
+            shown_vertices,
+            gap_threshold_ns,
+            broken_gap_count,
+            0,
+        )
+    ]
+    for track_id, rgb, verts in runs:
+        parts.append(_TRACK_RUN_HEAD.pack(track_id, len(verts), rgb[0], rgb[1], rgb[2], 0))
+        for x, y, z, t_ns in verts:
+            parts.append(_TRACK_VERTEX.pack(x, y, z, t_ns))
+    return b"".join(parts)
+
+
+def preview_tracks(
+    path: str | Path,
+    *,
+    budget: int = 200_000,
+    seed: int = 0,
+    gap_multiplier: float = 3.0,
+) -> TrackPreviewResult:
+    """Build bounded, time-ordered 3D track polylines strictly from ``tracks.bin`` + ``points3D.bin``.
+
+    - Models without ``colmap4d.v2`` tracks (legacy v1 or empty ``tracks.bin``) safely return
+      an empty valid ``tracks_preview.bin``.
+    - Sampling (when ``total_vertices > budget``) operates at **whole-track** granularity using
+      deterministic ``Random(seed)`` so displayed tracks keep intact temporal sequences.
+    - Large occlusion time gaps (``dt > gap_multiplier * p95(positive_dt)``) split a track into
+      separate contiguous sub-runs rather than drawing fake straight lines across occlusions.
+    """
+    _bounds(0, budget)
+    if not isinstance(seed, int) or isinstance(seed, bool):
+        raise ValueError("seed must be an integer")
+    if not isinstance(gap_multiplier, (int, float)) or isinstance(gap_multiplier, bool) or gap_multiplier <= 0:
+        raise ValueError("gap_multiplier must be a positive number")
+
+    v2 = _v2_root(path)
+    if v2 is None:
+        raw = _encode_tracks_preview_bin(
+            total_tracks=0,
+            shown_tracks=0,
+            total_vertices=0,
+            shown_vertices=0,
+            gap_threshold_ns=0,
+            broken_gap_count=0,
+            runs=[],
+        )
+        return TrackPreviewResult(
+            files={"tracks_preview.bin": raw},
+            total_tracks=0,
+            shown_tracks=0,
+            segment_run_count=0,
+            total_vertices=0,
+            shown_vertices=0,
+            gap_threshold_ns=0,
+            broken_gap_count=0,
+            missing_point_refs=0,
+            untimed_points_skipped=0,
+            sampled=False,
+        )
+
+    manifest = read_manifest(v2)
+    tracks_path = resolve_table_path(v2, manifest, "tracks")
+    p3d_path = resolve_table_path(v2, manifest, "points3D")
+    _, tracks_map = read_table_file(tracks_path, "tracks")
+
+    total_tracks = len(tracks_map)
+    total_vertices = sum(len(trk.point3d_ids) for trk in tracks_map.values())
+    candidate_ids = [tid for tid in sorted(tracks_map) if len(tracks_map[tid].point3d_ids) >= 2]
+    if not candidate_ids:
+        raw = _encode_tracks_preview_bin(
+            total_tracks=total_tracks,
+            shown_tracks=0,
+            total_vertices=total_vertices,
+            shown_vertices=0,
+            gap_threshold_ns=0,
+            broken_gap_count=0,
+            runs=[],
+        )
+        return TrackPreviewResult(
+            files={"tracks_preview.bin": raw},
+            total_tracks=total_tracks,
+            shown_tracks=0,
+            segment_run_count=0,
+            total_vertices=total_vertices,
+            shown_vertices=0,
+            gap_threshold_ns=0,
+            broken_gap_count=0,
+            missing_point_refs=0,
+            untimed_points_skipped=0,
+            sampled=False,
+        )
+
+    # Whole-track budget selection (never point-level sampling across tracks!)
+    sampled = False
+    if total_vertices <= budget:
+        selected_tids = candidate_ids
+    else:
+        sampled = True
+        rng = random.Random(seed)
+        shuffled = list(candidate_ids)
+        rng.shuffle(shuffled)
+        selected_tids = []
+        used = 0
+        for tid in shuffled:
+            n = len(tracks_map[tid].point3d_ids)
+            if used + n <= budget or not selected_tids:
+                selected_tids.append(tid)
+                used += n
+            if used >= budget:
+                break
+        selected_tids.sort()
+
+    needed_pids: set[int] = set()
+    for tid in selected_tids:
+        needed_pids.update(tracks_map[tid].point3d_ids)
+
+    # Stream points3D.bin once, retaining ONLY points referenced by selected tracks.
+    pt_lookup: dict[int, tuple[tuple[float, float, float], tuple[int, int, int], int | None]] = {}
+    with TableRandomAccessReader(p3d_path, "points3D") as reader:
+        for row_idx in range(len(reader)):
+            pt = reader.get_at(row_idx)
+            if pt.point3d_id in needed_pids:
+                pt_lookup[pt.point3d_id] = (
+                    (float(pt.xyz[0]), float(pt.xyz[1]), float(pt.xyz[2])),
+                    (int(pt.rgb[0]), int(pt.rgb[1]), int(pt.rgb[2])),
+                    pt.time_ns,
+                )
+                if len(pt_lookup) == len(needed_pids):
+                    break
+
+    missing_point_refs = 0
+    untimed_points_skipped = 0
+    resolved_tracks: list[tuple[int, tuple[int, int, int], list[tuple[int, int, float, float, float]]]] = []
+    pos_dts: list[int] = []
+
+    for tid in selected_tids:
+        verts: list[tuple[int, int, float, float, float]] = []
+        rgb_sum = [0, 0, 0]
+        rgb_cnt = 0
+        for pid in tracks_map[tid].point3d_ids:
+            rec = pt_lookup.get(pid)
+            if rec is None:
+                missing_point_refs += 1
+                continue
+            xyz, rgb, t_ns = rec
+            if t_ns is None:
+                untimed_points_skipped += 1
+                continue
+            if not (math.isfinite(xyz[0]) and math.isfinite(xyz[1]) and math.isfinite(xyz[2])):
+                continue
+            verts.append((t_ns, pid, xyz[0], xyz[1], xyz[2]))
+            rgb_sum[0] += rgb[0]
+            rgb_sum[1] += rgb[1]
+            rgb_sum[2] += rgb[2]
+            rgb_cnt += 1
+        if len(verts) < 2:
+            continue
+        verts.sort(key=lambda item: (item[0], item[1]))
+        # Guard single ultra-long track exceeding budget without breaking ordering
+        if len(verts) > budget:
+            verts = verts[:budget]
+        avg_rgb = (
+            max(0, min(255, rgb_sum[0] // rgb_cnt)),
+            max(0, min(255, rgb_sum[1] // rgb_cnt)),
+            max(0, min(255, rgb_sum[2] // rgb_cnt)),
+        )
+        for i in range(len(verts) - 1):
+            dt = verts[i + 1][0] - verts[i][0]
+            if dt > 0:
+                pos_dts.append(dt)
+        resolved_tracks.append((int(tid), avg_rgb, verts))
+
+    # Derive adaptive occlusion gap threshold from actual track temporal cadence (p95 * gap_multiplier).
+    gap_threshold_ns = 0
+    if pos_dts:
+        pos_dts.sort()
+        p95_idx = min(len(pos_dts) - 1, int(0.95 * (len(pos_dts) - 1)))
+        p95_dt = pos_dts[p95_idx]
+        gap_threshold_ns = max(1, int(round(p95_dt * float(gap_multiplier))))
+
+    runs: list[tuple[int, tuple[int, int, int], list[tuple[float, float, float, int]]]] = []
+    broken_gap_count = 0
+    shown_tracks = 0
+    shown_vertices = 0
+
+    for tid, avg_rgb, verts in resolved_tracks:
+        track_runs: list[list[tuple[float, float, float, int]]] = []
+        current_run: list[tuple[float, float, float, int]] = [
+            (verts[0][2], verts[0][3], verts[0][4], verts[0][0])
+        ]
+        for i in range(1, len(verts)):
+            dt = verts[i][0] - verts[i - 1][0]
+            if gap_threshold_ns > 0 and dt > gap_threshold_ns:
+                broken_gap_count += 1
+                if len(current_run) >= 2:
+                    track_runs.append(current_run)
+                current_run = [(verts[i][2], verts[i][3], verts[i][4], verts[i][0])]
+            else:
+                current_run.append((verts[i][2], verts[i][3], verts[i][4], verts[i][0]))
+        if len(current_run) >= 2:
+            track_runs.append(current_run)
+        if track_runs:
+            shown_tracks += 1
+            for r in track_runs:
+                shown_vertices += len(r)
+                runs.append((tid, avg_rgb, r))
+
+    raw = _encode_tracks_preview_bin(
+        total_tracks=total_tracks,
+        shown_tracks=shown_tracks,
+        total_vertices=total_vertices,
+        shown_vertices=shown_vertices,
+        gap_threshold_ns=gap_threshold_ns,
+        broken_gap_count=broken_gap_count,
+        runs=runs,
+    )
+    return TrackPreviewResult(
+        files={"tracks_preview.bin": raw},
+        total_tracks=total_tracks,
+        shown_tracks=shown_tracks,
+        segment_run_count=len(runs),
+        total_vertices=total_vertices,
+        shown_vertices=shown_vertices,
+        gap_threshold_ns=gap_threshold_ns,
+        broken_gap_count=broken_gap_count,
+        missing_point_refs=missing_point_refs,
+        untimed_points_skipped=untimed_points_skipped,
+        sampled=sampled,
+    )
+
+
 def preview_files(
     path: str | Path,
     *,
-    part: Literal["cameras", "points"],
+    part: Literal["cameras", "points", "tracks"],
     budget: int = 200_000,
     seed: int = 0,
     offset: int = 0,
@@ -862,8 +1137,21 @@ def preview_files(
     """Encode only the requested component as a bounded ordinary COLMAP fileset.
 
     Points default to seeded stratified jitter; supplying ``limit`` selects consecutive
-    pagination instead. Cameras default to a 100,000-pose page. No source writes.
+    pagination instead. Cameras default to a 100,000-pose page. Tracks emit authoritative
+    ``tracks_preview.bin`` polylines derived from ``tracks.bin`` + ``points3D.bin``.
+    No source writes.
     """
+    if part == "tracks":
+        trk = preview_tracks(path, budget=budget, seed=seed)
+        return PreviewFiles(
+            trk.files,
+            trk.total_tracks,
+            trk.shown_tracks,
+            [],
+            False,
+            None,
+            None,
+        )
     if part == "points":
         batch = (
             sample_points(path, budget=budget, seed=seed)

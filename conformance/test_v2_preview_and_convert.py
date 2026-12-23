@@ -364,3 +364,163 @@ def test_five_table_sensors_custom_paths_zero_id_duplicate_alias_and_codec(tmp_p
     (root / "meta" / "stations.bin").unlink()
     with pytest.raises(ValueError, match="missing declared table 'sensors'"):
         codec_mod.Colmap4DModel(root).validate(spec=None)
+
+
+def _parse_tracks_preview_bin(raw: bytes):
+    (
+        magic,
+        flags,
+        total_tracks,
+        shown_tracks,
+        run_count,
+        total_vertices,
+        shown_vertices,
+        gap_threshold_ns,
+        broken_gap_count,
+        _reserved,
+    ) = struct.unpack_from("<8sIIIIQQqII", raw, 0)
+    assert magic == b"C4TP0001"
+    off = 56
+    runs = []
+    for _ in range(run_count):
+        track_id, count, r, g, b, _pad = struct.unpack_from("<QIBBBB", raw, off)
+        off += 16
+        verts = []
+        for _ in range(count):
+            x, y, z, t_ns = struct.unpack_from("<fffq", raw, off)
+            off += 20
+            verts.append((x, y, z, t_ns))
+        runs.append({"track_id": track_id, "rgb": (r, g, b), "verts": verts})
+    assert off == len(raw)
+    return {
+        "flags": flags,
+        "total_tracks": total_tracks,
+        "shown_tracks": shown_tracks,
+        "total_vertices": total_vertices,
+        "shown_vertices": shown_vertices,
+        "gap_threshold_ns": gap_threshold_ns,
+        "broken_gap_count": broken_gap_count,
+        "runs": runs,
+    }
+
+
+def test_preview_tracks_real_track_identity_gaps_untimed_and_whole_track_sampling(tmp_path: Path):
+    """Verify preview_tracks constructs trajectories strictly per track_id, orders by time_ns,
+    omits missing/untimed refs without fabricating t=0, splits large occlusion gaps,
+    samples whole tracks under budget, and handles v1 / 0-track models safely."""
+    root = tmp_path / "v2_tracks"
+    m = ModelV2(manifest=ManifestV2(clock_domain="cam_clock", time_convention="mid_exposure"))
+    m.add_camera(
+        CameraV2(
+            camera_id=1,
+            width=640,
+            height=480,
+            intrinsics_kind="parametric",
+            model="PINHOLE",
+            params=(500.0, 500.0, 320.0, 240.0),
+        )
+    )
+    m.add_image(
+        ImageV2(
+            image_id=1,
+            camera_id=1,
+            name="f0.jpg",
+            registered=True,
+            qvec=(1.0, 0.0, 0.0, 0.0),
+            tvec=(0.0, 0.0, 0.0),
+            time_ns=1_000_000_000,
+        )
+    )
+    # Track 10: 4 timed points with a large occlusion gap between t=1.01s and t=2.00s,
+    # added deliberately out of chronological order, plus 1 untimed point (must be skipped)
+    # and 1 missing point3d_id (9999, must be counted and skipped).
+    # Normal step = 10 ms (10_000_000 ns); occlusion jump = 990 ms >> 3 * 10 ms.
+    pts_t10 = [
+        (102, (0.2, 0.0, 1.0), (200, 100, 50), 1_010_000_000),
+        (101, (0.0, 0.0, 1.0), (200, 100, 50), 1_000_000_000),
+        (104, (1.2, 0.0, 1.0), (200, 100, 50), 2_010_000_000),
+        (103, (1.0, 0.0, 1.0), (200, 100, 50), 2_000_000_000),
+        (105, (9.0, 9.0, 9.0), (200, 100, 50), None),
+    ]
+    for pid, xyz, rgb, t_ns in pts_t10:
+        m.add_point3d(Point3DV2(point3d_id=pid, xyz=xyz, rgb=rgb, error=0.1, time_ns=t_ns, track_id=10))
+    m.tracks[10] = TrackV2(track_id=10, point3d_ids=(102, 101, 104, 103, 105, 9999))
+
+    # Track 20: 4 contiguous points with 10 ms spacing
+    for i in range(4):
+        pid = 201 + i
+        m.add_point3d(
+            Point3DV2(
+                point3d_id=pid,
+                xyz=(0.0, float(i), 2.0),
+                rgb=(10, 200, 30),
+                error=0.1,
+                time_ns=1_000_000_000 + i * 10_000_000,
+                track_id=20,
+            )
+        )
+    # Track 30: 4 contiguous points with 10 ms spacing
+    for i in range(4):
+        pid = 301 + i
+        m.add_point3d(
+            Point3DV2(
+                point3d_id=pid,
+                xyz=(2.0, float(i), 2.0),
+                rgb=(30, 40, 220),
+                error=0.1,
+                time_ns=1_000_000_000 + i * 10_000_000,
+                track_id=30,
+            )
+        )
+    write_v2_model(root, m, validate=False)
+
+    res = preview.preview_tracks(root, budget=1000)
+    assert res.total_tracks == 3
+    assert res.shown_tracks == 3
+    assert res.sampled is False
+    assert res.broken_gap_count == 1
+    assert res.missing_point_refs == 1
+    assert res.untimed_points_skipped == 1
+    assert res.segment_run_count == 4  # Track 10 split into 2 runs, Track 20 (1), Track 30 (1)
+    assert res.shown_vertices == 12
+
+    decoded = _parse_tracks_preview_bin(res.files["tracks_preview.bin"])
+    assert decoded["broken_gap_count"] == 1
+    assert decoded["total_tracks"] == 3
+    assert decoded["shown_tracks"] == 3
+    assert decoded["shown_vertices"] == 12
+    t10_runs = [r for r in decoded["runs"] if r["track_id"] == 10]
+    assert len(t10_runs) == 2
+    assert [v[3] for v in t10_runs[0]["verts"]] == [1_000_000_000, 1_010_000_000]
+    assert [v[3] for v in t10_runs[1]["verts"]] == [2_000_000_000, 2_010_000_000]
+    # Verify chronological ordering and no cross-track contamination in every run
+    for run in decoded["runs"]:
+        ts = [v[3] for v in run["verts"]]
+        assert ts == sorted(ts)
+
+    # Whole-track budget sampling: budget=6 can fit at most 1 of the 3 tracks (4 verts each)
+    sampled_res = preview.preview_tracks(root, budget=6, seed=7)
+    assert sampled_res.sampled is True
+    assert sampled_res.shown_tracks == 1
+    assert sampled_res.shown_vertices == 4
+    # Deterministic with same seed
+    sampled_res2 = preview.preview_tracks(root, budget=6, seed=7)
+    assert sampled_res2.files["tracks_preview.bin"] == sampled_res.files["tracks_preview.bin"]
+
+    # preview_files(..., part="tracks") delegates cleanly
+    pf = preview.preview_files(root, part="tracks", budget=1000)
+    assert pf.total == 3
+    assert pf.shown == 3
+    assert pf.files["tracks_preview.bin"] == res.files["tracks_preview.bin"]
+
+    # Legacy v1 and 0-track unposed v2 must safely return 0 tracks without error
+    v1 = _make_legacy_v1(tmp_path / "v1_no_tracks")
+    v1_res = preview.preview_tracks(v1)
+    assert v1_res.total_tracks == 0
+    assert v1_res.segment_run_count == 0
+    assert _parse_tracks_preview_bin(v1_res.files["tracks_preview.bin"])["runs"] == []
+
+    unposed = _make_unposed_v2(tmp_path / "v2_no_tracks")
+    unposed_res = preview.preview_tracks(unposed)
+    assert unposed_res.total_tracks == 0
+    assert unposed_res.segment_run_count == 0
