@@ -1,0 +1,69 @@
+apiVersion: hololab.dev/v1
+kind: Algorithm
+name: col4d/colmap4d-v1-to-v2
+version: 0.1.0
+description: Explicitly import and convert a legacy colmap4d v1 directory into canonical colmap4d (v2).
+source_entry: convert.py
+category: reconstruction/colmap4d
+docs: >-
+  Read-only conversion from legacy colmap4d v1 (sparse/0 + times.bin / points_t.bin +
+  optional point_maps / ray_grids / images) into canonical colmap4d.v2 (manifest.json +
+  4 self-describing binary tables). Never mutates the input directory. Validates the
+  resulting v2 directory before returning.
+inputs:
+  source:
+    tags: [colmap4d]
+    storage: dir
+outputs:
+  model:
+    tags: [colmap4d]
+    storage: dir
+params:
+  import_point_maps:
+    type: bool
+    default: true
+    description: Import unified .c4pm or legacy point_maps/depth_maps into v2.
+  import_ray_grids:
+    type: bool
+    default: true
+    description: Import ray_grids.json and .c4ray binaries into v2.
+  inherit_point_time_from_image:
+    type: bool
+    default: false
+    description: Inherit missing Point3D timestamps from the earliest timed observing image.
+  clamp_negative_error:
+    type: bool
+    default: true
+    description: Clamp legacy COLMAP -1.0 reprojection error sentinels to 0.0 for v2 compliance.
+  copy_images:
+    type: bool
+    default: true
+    description: Copy source images/ directory into the converted v2 model directory.
+  if_already_v2:
+    type: enum
+    values: ["error", "copy"]
+    default: "error"
+    description: Behavior when source is already a colmap4d.v2 directory.
+requires:
+  packages: [colmap4d>=2.0.0.dev0]
+runtime:
+  env: colmap4d
+  gpu:
+    required: false
+  resources:
+    scratch_gb: 16.0
+    mem_gb: 8.0
+exec:
+  shell: |
+    set -euo pipefail
+    python -u "{{ pack_dir }}/convert.py" \
+      --source "{{ inputs.source }}" \
+      --output "{{ outputs.model }}" \
+      --import-point-maps "{{ params.import_point_maps }}" \
+      --import-ray-grids "{{ params.import_ray_grids }}" \
+      --inherit-point-time-from-image "{{ params.inherit_point_time_from_image }}" \
+      --clamp-negative-error "{{ params.clamp_negative_error }}" \
+      --copy-images "{{ params.copy_images }}" \
+      --if-already-v2 "{{ params.if_already_v2 }}"
+idempotency:
+  marker: "{{ outputs.model }}/.hololab-done"

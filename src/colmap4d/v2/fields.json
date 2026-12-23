@@ -1,0 +1,29 @@
+{
+  "registry_format": "colmap4d.v2.fields",
+  "registry_version": 1,
+  "tables": {
+    "cameras": {},
+    "images": {
+      "source_observation_id": {
+        "type": "string",
+        "non_empty": true,
+        "description": "Stable cross-segment observation identifier (camera x original capture instant)."
+      },
+      "dynamic_mask_path": {
+        "type": "string",
+        "path_kind": "relative_posix",
+        "description": "Relative POSIX path to continuous dynamic-object probability map for this image."
+      }
+    },
+    "points3D": {
+      "velocity": {
+        "type": "float32[3]",
+        "frame": "colmap_world",
+        "unit": "m/s",
+        "description": "World-frame instantaneous 3D velocity (vx, vy, vz) in meters per second."
+      }
+    },
+    "tracks": {},
+    "sensors": {}
+  }
+}

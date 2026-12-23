@@ -21,6 +21,14 @@ existing file — so old tools open it as a perfectly normal (static) reconstruc
 > affiliated with or endorsed by** the COLMAP project; "COLMAP" is used only to name the format
 > it extends.
 
+### Physical camera identity in the [v2 draft](spec/colmap4d-v2.0-draft.md)
+
+In v2, `Image.sensor_id` points to the physical camera in `sensors.bin`, while `Image.camera_id`
+points to the calibration in `cameras.bin`. Two images from the same zoom camera can keep the
+same sensor and use different calibrations. **This is not a COLMAP rig sensor**: it implies
+neither a rigid mounting nor synchronized exposures. The table may be omitted when camera
+identities are unknown. This is a v2 feature, not a change to the frozen v1 format below.
+
 ## Which one are you?
 
 | I want to… | go to |

@@ -6,6 +6,39 @@ README "Versioning" section). Each entry is tagged by category:
 - **clarification** — wording/structure only; no conformant behavior changes.
 - **normative change** — changes an obligation or behavior (a conformant reader/writer may need updating).
 
+## v2.0-draft — native 4D sparse model (`colmap4d.v2`, experimental draft)
+
+- **[normative change]** Added an optional native `sensors.bin` table and nullable core
+  `Image.sensor_id` (image flag `0x20`) to the [v2 draft](colmap4d-v2.0-draft.md).
+  Physical camera identity is independent of calibration and distinct from COLMAP rig sensors.
+  Existing four-table v2 models retain unknown identities. Readers of the earlier draft need
+  an update to consume sensor-bearing models. Frozen v1.0 and its goldens are unchanged.
+
+- **[normative change]** Added independent **`colmap4d.v2`** format draft in
+  [`spec/colmap4d-v2.0-draft.md`](colmap4d-v2.0-draft.md): `manifest.json` + self-describing
+  random-access binary tables (`cameras.bin`, `images.bin`, `points3D.bin`, `tracks.bin`) with
+  explicit magics/length bounds, parametric or explicit `RayGrid` cameras, unregistered images
+  with optional pose, independent `int64` ns `Point3D` timestamps, materialized bidirectional
+  `Point2D <-> Point3D` and `Point3D <-> Track` reciprocity (non-decreasing track timestamps
+  allowing ties and gaps), built-in `colmap4d/v2/fields.json` extension registry
+  (`Image.source_observation_id`, `Image.dynamic_mask_path`, `Point3D.velocity`), and v1/COLMAP
+  importers. **Frozen v1.0 (`spec/colmap4d-v1.0.md`) and `conformance/golden/**` are unchanged.**
+- **[clarification]** Hardened [`spec/colmap4d-v2.0-draft.md`](colmap4d-v2.0-draft.md) directory
+  overwrite guards (symlinks, non-empty unknown dirs, expanded legacy markers), explicit POSIX
+  staged-commit / backup-swap rollback semantics, unique `manifest.tables` paths, cross-model
+  time/scale merge guards (disallowing merge of undeclared `clock_domain=null` timed models or
+  conflicting `time_convention`/`meters_per_unit`), and directory-level sidecar synchronization
+  (`crop_v2_dir`, `renumber_v2_dir`, `merge_v2_dirs`).
+
+## Optional extensions (additive to frozen v1.0)
+
+- **[additive optional extension]** **`ray_grid` + `depth_map` (v1)** in
+  [`spec/extensions/ray-grid-depth-map-v1.md`](extensions/ray-grid-depth-map-v1.md). Adds
+  optional per-camera / per-image ray grids (`ray_grids.json` + `.c4ray`, supporting explicit
+  `z_normalized` 2-channel and `unit_xyz` 3-channel encodings) and per-image depth maps
+  (`depth_maps.json` + `.c4dep`, supporting `z_depth` and `ray_distance`, optional `valid_mask`
+  and `confidence`). No frozen v1.0 rule or golden is modified.
+
 ## 1.0 — spec frozen
 
 Part I (I.A–I.E) and the conformance goldens in `conformance/golden/` are now **normative and
