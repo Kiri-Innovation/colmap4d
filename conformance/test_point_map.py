@@ -213,11 +213,17 @@ def test_core_import_does_not_import_numpy():
         "assert 'numpy' not in sys.modules; "
         "assert 'colmap4d.point_map' not in sys.modules"
     )
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    env = os.environ.copy()
+    env["PYTHONPATH"] = (
+        f"{src_dir}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_dir
+    )
     proc = subprocess.run(
         [sys.executable, "-c", code],
         check=False,
         capture_output=True,
         text=True,
+        env=env,
     )
     assert proc.returncode == 0, proc.stderr
 

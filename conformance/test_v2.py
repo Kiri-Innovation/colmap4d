@@ -753,11 +753,17 @@ def test_import_from_v1_and_plain_colmap(tmp_path):
 
 def test_v2_example_script_runs():
     pytest.importorskip("numpy")
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    env = os.environ.copy()
+    env["PYTHONPATH"] = (
+        f"{src_dir}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_dir
+    )
     proc = subprocess.run(
         [sys.executable, str(EXAMPLE_SCRIPT)],
         check=False,
         capture_output=True,
         text=True,
+        env=env,
     )
     assert proc.returncode == 0, proc.stderr
     assert "Merged 2 segments on disk: 600 images" in proc.stdout
